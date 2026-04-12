@@ -2,6 +2,7 @@
 members = [
     "crates/portolan",
     "crates/portolan_core",
+    "crates/portolan_filter",
     "crates/portolan_ingest",
     "crates/portolan_integration_tests",
     "crates/portolan_leit",
@@ -33,6 +34,7 @@ categories = ["data-structures", "development-tools"]
 # Internal crate dependencies
 portolan = { default-features = false, path = "crates/portolan" }
 portolan_core = { default-features = false, path = "crates/portolan_core" }
+portolan_filter = { default-features = false, path = "crates/portolan_filter" }
 portolan_ingest = { default-features = false, path = "crates/portolan_ingest" }
 portolan_integration_tests = { path = "crates/portolan_integration_tests" }
 portolan_leit = { default-features = false, path = "crates/portolan_leit" }

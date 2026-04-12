@@ -14,6 +14,7 @@ env:
   RUST_MIN_VER_PKGS: >-
     -p portolan
     -p portolan_core
+    -p portolan_filter
     -p portolan_ingest
     -p portolan_leit
     -p portolan_live

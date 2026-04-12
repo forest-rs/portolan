@@ -12,6 +12,7 @@ explicit ownership boundaries, you can drop down into the lower-level
 Top-level exports cover the common retrieval path:
 
 - hits, evidence, affordances, budgets, and context
+- arena-based structured filter programs
 - query envelopes
 - live sessions and incremental search events
 - candidate buffers and source traits

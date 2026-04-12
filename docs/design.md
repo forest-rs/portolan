@@ -86,6 +86,10 @@ lexical indexing, canonical world state, or host action execution.
 - `projection`
   - A host-authored materialized view of one subject used to feed retrieval
     backends such as Leit.
+- `filter program`
+  - One arena-based structured filter expression, typically represented by
+    `portolan_filter::FilterExpr`, that can be shared across several source
+    kinds.
 
 ## Current crate map
 
@@ -100,6 +104,11 @@ lexical indexing, canonical world state, or host action execution.
   - Owns the small common query envelope.
   - Explicitly does not own a rich global query language or host-specific
     semantics.
+- `portolan_filter`
+  - Owns the small arena-based structured filter program shared across source
+    kinds.
+  - Explicitly does not own faceting, aggregation, or backend-specific
+    planning.
 - `portolan_source`
   - Owns the first retrieval seam: sources push candidates into sinks under an
     explicit context and budget.
@@ -131,14 +140,10 @@ lexical indexing, canonical world state, or host action execution.
 - `portolan_integration_tests`
   - Owns cross-crate verification only.
 
-## Planned crate map
+## Planned areas
 
-- `portolan_ingest`
-  - Incremental updates and materialization workflows.
-- `portolan_filter`
-  - Richer structured filters and faceting above the small query envelope.
-  - Explicitly does not need to land before Portolan can drive Leit's current
-    external filter evaluator.
+- richer structured filters and faceting above the current filter program
+- incremental ingest updates beyond the current catalog-to-index helpers
 
 ## Dependency rules
 
@@ -146,6 +151,7 @@ lexical indexing, canonical world state, or host action execution.
   optional modules for heavier layers such as schema, ingest, and Leit-backed
   retrieval.
 - `portolan_core` depends on `leit_core` for shared score and field vocabulary.
+- `portolan_filter` depends only on `alloc`.
 - `portolan_schema` depends on `portolan_core` and `leit_core`.
 - `portolan_query` depends only on `portolan_core`.
 - `portolan_source` depends on `portolan_core` and `portolan_query`.

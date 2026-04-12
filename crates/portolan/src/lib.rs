@@ -45,6 +45,7 @@
 //!   Leit-backed retrieval
 //!
 //! The intended top-level workflow is:
+//! - optionally construct one [`FilterExpr`] for structured retrieval
 //! - construct a [`PortolanQuery`]
 //! - package one host-defined [`RetrievalContext`]
 //! - run sources through a [`RetrievalRouter`]
@@ -82,6 +83,14 @@ extern crate std;
 /// rather than the curated top-level re-exports.
 pub mod core {
     pub use portolan_core::*;
+}
+
+/// Arena-based structured filter programs.
+///
+/// This module exposes the shared `portolan_filter` vocabulary directly for
+/// callers that want one common filter shape across several source kinds.
+pub mod filter {
+    pub use portolan_filter::*;
 }
 
 /// Observation and trace records.
@@ -151,6 +160,10 @@ pub mod leit {
 pub use portolan_core::{
     Affordance, AffordanceResolver, Evidence, FieldId, PortolanHit, RetrievalBudget,
     RetrievalContext, RetrievalOrigin, Score, StandardAffordance, SubjectRef,
+};
+pub use portolan_filter::{
+    FilterArena, FilterExpr, FilterNode, FilterNodeId, FilterPredicate, InvalidFilterExpr,
+    PredicateMatcher, ScalarValue, UnsupportedFilterShape,
 };
 pub use portolan_live::{
     LiveCoordinator, LiveCoordinatorSession, LiveSession, LiveSource, LocalResultId, PollOutcome,

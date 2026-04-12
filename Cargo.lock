@@ -251,6 +251,7 @@ name = "portolan"
 version = "0.1.0"
 dependencies = [
  "portolan_core",
+ "portolan_filter",
  "portolan_ingest",
  "portolan_leit",
  "portolan_live",
@@ -267,6 +268,10 @@ version = "0.1.0"
 dependencies = [
  "leit_core",
 ]
+
+[[package]]
+name = "portolan_filter"
+version = "0.1.0"
 
 [[package]]
 name = "portolan_ingest"
@@ -287,6 +292,7 @@ dependencies = [
  "leit_index",
  "leit_text",
  "portolan_core",
+ "portolan_filter",
  "portolan_leit",
  "portolan_observe",
  "portolan_query",
@@ -300,6 +306,7 @@ version = "0.1.0"
 dependencies = [
  "leit_index",
  "portolan_core",
+ "portolan_filter",
  "portolan_query",
  "portolan_schema",
  "portolan_source",
@@ -486,6 +493,7 @@ dependencies = [
  "leit_index",
  "leit_text",
  "portolan_core",
+ "portolan_filter",
  "portolan_ingest",
  "portolan_leit",
  "portolan_query",

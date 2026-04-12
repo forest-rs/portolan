@@ -6,7 +6,7 @@
 //! The common query model stays deliberately narrow:
 //! - raw text
 //! - optional scope
-//! - optional filters
+//! - one optional structured filter program
 //! - a parsed envelope that hosts may lower further
 //!
 //! Callers usually construct a [`PortolanQuery`] first, then pass it into a
@@ -20,7 +20,6 @@ extern crate alloc;
 extern crate std;
 
 use alloc::string::String;
-use alloc::vec::Vec;
 
 /// A host-extensible structured query envelope.
 ///
@@ -70,13 +69,13 @@ impl<Scope, Filter> PortolanQuery<Scope, Filter> {
         Self::new(text.clone(), ParsedQuery::Scoped { scope, text })
     }
 
-    /// Create a structured query with filters.
+    /// Create a structured query with one filter program.
     ///
-    /// This is the narrow structured form used when the host already has
-    /// filter tokens to carry alongside free text.
-    pub fn structured(filters: Vec<Filter>, text: impl Into<String>) -> Self {
+    /// This is the narrow structured form used when the host already has one
+    /// parsed filter program to carry alongside free text.
+    pub fn structured(filter: Filter, text: impl Into<String>) -> Self {
         let text = text.into();
-        Self::new(text.clone(), ParsedQuery::Structured { filters, text })
+        Self::new(text.clone(), ParsedQuery::Structured { filter, text })
     }
 }
 
@@ -99,10 +98,10 @@ pub enum ParsedQuery<Scope = (), Filter = ()> {
         /// Free text constrained by the scope.
         text: String,
     },
-    /// Text query with host-defined filters.
+    /// Text query with one host-defined filter program.
     Structured {
-        /// Host-defined structured filters.
-        filters: Vec<Filter>,
+        /// Host-defined structured filter payload.
+        filter: Filter,
         /// Free text combined with the filters.
         text: String,
     },
@@ -138,6 +137,20 @@ mod tests {
         assert_eq!(
             query.parsed,
             ParsedQuery::Text {
+                text: "open".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn structured_constructor_builds_filter_query() {
+        let query = PortolanQuery::<(), &'static str>::structured("kind=command", "open");
+
+        assert_eq!(query.raw, "open");
+        assert_eq!(
+            query.parsed,
+            ParsedQuery::Structured {
+                filter: "kind=command",
                 text: "open".into(),
             }
         );
