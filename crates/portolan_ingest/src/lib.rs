@@ -73,7 +73,7 @@ mod tests {
 
     use super::{FieldAlias, build_leit_index};
     use leit_core::FieldId;
-    use leit_index::ExecutionWorkspace;
+    use leit_index::{ExecutionWorkspace, NoFilter};
     use leit_text::{Analyzer, FieldAnalyzers, UnicodeNormalizer, WhitespaceTokenizer};
     use portolan_core::StandardAffordance;
     use portolan_schema::{MaterializedField, ProjectionCatalog, SubjectProjection};
@@ -111,7 +111,13 @@ mod tests {
         .expect("catalog should materialize");
         let mut workspace = ExecutionWorkspace::new();
         let hits = workspace
-            .search(&index, "open", 5, leit_index::SearchScorer::bm25())
+            .search(
+                &index,
+                "open",
+                5,
+                leit_index::SearchScorer::bm25(),
+                &NoFilter,
+            )
             .expect("search should succeed");
 
         assert_eq!(hits.len(), 1);

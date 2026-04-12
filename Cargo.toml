@@ -44,9 +44,9 @@ portolan_schema = { default-features = false, path = "crates/portolan_schema" }
 portolan_source = { default-features = false, path = "crates/portolan_source" }
 
 # Upstream workspace dependencies
-leit_core = { default-features = false, git = "https://github.com/forest-rs/leit.git", rev = "ab1272799aff902910d2198a504c6b651b413a27" }
-leit_index = { default-features = false, git = "https://github.com/forest-rs/leit.git", rev = "ab1272799aff902910d2198a504c6b651b413a27" }
-leit_text = { default-features = false, git = "https://github.com/forest-rs/leit.git", rev = "ab1272799aff902910d2198a504c6b651b413a27" }
+leit_core = { default-features = false, git = "https://github.com/forest-rs/leit.git", rev = "e8c11949fd1935f94dfecade8626ccdc9a316bbb" }
+leit_index = { default-features = false, git = "https://github.com/forest-rs/leit.git", rev = "e8c11949fd1935f94dfecade8626ccdc9a316bbb" }
+leit_text = { default-features = false, git = "https://github.com/forest-rs/leit.git", rev = "e8c11949fd1935f94dfecade8626ccdc9a316bbb" }
 
 [workspace.lints]
 # LINEBENDER LINT SET - Cargo.toml - v8

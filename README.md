@@ -70,6 +70,11 @@ That means a surface can ask for "camera" and receive results like:
 Portolan is useful when not everything is fully indexed all the time and when
 results need to stay connected to live host state.
 
+Today, Portolan's Leit adapter can also lower host-defined structured query
+filters into Leit external filter slots. That is enough for a first filter
+story over materialized sources without committing Portolan to Leit's newer
+native structured predicate path before that backend support settles.
+
 ## A Short Example
 
 Here is the shape of a host asking Portolan for candidates:
@@ -196,6 +201,12 @@ returned as typed hits with provenance and affordances.
 
 The current examples and helpers demonstrate the shape of explainability, but
 they do not yet guarantee backend-truth provenance for every evidence record.
+
+Leit-backed materialized retrieval now supports one narrow filter path:
+Portolan can lower host-defined structured query filters into Leit's external
+filter evaluator. Portolan does not yet depend on Leit's native structured
+predicate execution, so richer filter and facet APIs still belong to future
+`portolan_filter` work.
 
 Verification now has a small ergonomic surface in `portolan_route`, and the
 command-palette example demonstrates composing host-truth checks without a

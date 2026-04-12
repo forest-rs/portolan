@@ -10,7 +10,10 @@ use portolan_core::{
     Affordance, Evidence, PortolanHit, RetrievalBudget, RetrievalContext, RetrievalOrigin,
     StandardAffordance,
 };
-use portolan_leit::LeitSource;
+use portolan_leit::{
+    DocFilter, FilterLowerer as LeitFilterLowerer, LeitSource, NoFilterLowerer,
+    StructuredFilterLowerer,
+};
 use portolan_query::PortolanQuery;
 use portolan_route::{
     ReconciliationPolicy, RetrievalRouter, RoutePlan, RoutePolicy, RouteStage,
@@ -129,27 +132,31 @@ struct StagedLeitSource<
     'a,
     Mapper,
     Lowerer = portolan_leit::TextQueryLowerer,
+    FilterBuilder = NoFilterLowerer,
     Enricher = portolan_leit::NoopHitEnricher,
 > {
-    inner: LeitSource<'a, Mapper, Lowerer, Enricher>,
+    inner: LeitSource<'a, Mapper, Lowerer, FilterBuilder, Enricher>,
 }
 
-impl<'a, Mapper, Lowerer, Enricher> StagedLeitSource<'a, Mapper, Lowerer, Enricher> {
-    fn new(inner: LeitSource<'a, Mapper, Lowerer, Enricher>) -> Self {
+impl<'a, Mapper, Lowerer, FilterBuilder, Enricher>
+    StagedLeitSource<'a, Mapper, Lowerer, FilterBuilder, Enricher>
+{
+    fn new(inner: LeitSource<'a, Mapper, Lowerer, FilterBuilder, Enricher>) -> Self {
         Self { inner }
     }
 }
 
-impl<'a, Mapper, Lowerer, Enricher> RetrievalSource<DemoSubject>
-    for StagedLeitSource<'a, Mapper, Lowerer, Enricher>
+impl<'a, Mapper, Lowerer, FilterBuilder, Enricher, Filter> RetrievalSource<DemoSubject, (), Filter>
+    for StagedLeitSource<'a, Mapper, Lowerer, FilterBuilder, Enricher>
 where
     Mapper: Fn(u32) -> Option<DemoSubject>,
-    Lowerer: portolan_leit::QueryLowerer<(), ()>,
+    Lowerer: portolan_leit::QueryLowerer<(), Filter>,
+    FilterBuilder: LeitFilterLowerer<(), Filter>,
     Enricher: portolan_leit::HitEnricher<DemoSubject>,
 {
     fn retrieve_into(
         &self,
-        query: &PortolanQuery,
+        query: &PortolanQuery<(), Filter>,
         context: &RetrievalContext,
         budget: RetrievalBudget,
         out: &mut dyn CandidateSink<DemoSubject>,
@@ -158,15 +165,26 @@ where
     }
 }
 
-impl<'a, Mapper, Lowerer, Enricher> StagedRetrievalSource<DemoSubject>
-    for StagedLeitSource<'a, Mapper, Lowerer, Enricher>
+impl<'a, Mapper, Lowerer, FilterBuilder, Enricher, Filter>
+    StagedRetrievalSource<DemoSubject, (), Filter>
+    for StagedLeitSource<'a, Mapper, Lowerer, FilterBuilder, Enricher>
 where
     Mapper: Fn(u32) -> Option<DemoSubject>,
-    Lowerer: portolan_leit::QueryLowerer<(), ()>,
+    Lowerer: portolan_leit::QueryLowerer<(), Filter>,
+    FilterBuilder: LeitFilterLowerer<(), Filter>,
     Enricher: portolan_leit::HitEnricher<DemoSubject>,
 {
     fn stage(&self) -> RouteStage {
         RouteStage::Materialized
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AcceptOnlyDoc(u32);
+
+impl DocFilter for AcceptOnlyDoc {
+    fn matches_doc(&self, doc_id: u32) -> bool {
+        self.0 == doc_id
     }
 }
 
@@ -585,4 +603,47 @@ fn keeps_higher_scoring_subject_when_requested() {
     );
     assert_eq!(sink.as_slice()[0].origin, RetrievalOrigin::ContextCache);
     assert_eq!(sink.as_slice()[0].score, Score::new(1.80));
+}
+
+#[test]
+fn leit_source_applies_structured_query_filters_via_external_slots() {
+    let index = test_index();
+    let leit = StagedLeitSource::new(
+        LeitSource::new(
+            &index,
+            |doc_id| match doc_id {
+                1 => Some(DemoSubject("command.open_scene")),
+                2 => Some(DemoSubject("command.inspect_object")),
+                _ => None,
+            },
+            SearchScorer::bm25(),
+        )
+        .with_filter_lowerer(StructuredFilterLowerer),
+    );
+    let sources: [(
+        &str,
+        &dyn StagedRetrievalSource<DemoSubject, (), AcceptOnlyDoc>,
+    ); 1] = [("leit.materialized", &leit)];
+    let query = PortolanQuery::<(), AcceptOnlyDoc>::structured(vec![AcceptOnlyDoc(2)], "inspect");
+    let router = RetrievalRouter::new();
+    let mut sink = CandidateBuffer::<DemoSubject>::new();
+
+    let trace = router.retrieve_traced(
+        RoutePlan::standard(),
+        &sources,
+        &query,
+        &RetrievalContext::default(),
+        RetrievalBudget::interactive_default(),
+        &mut sink,
+    );
+
+    assert_eq!(trace.sources_visited, 1);
+    assert_eq!(trace.stages_visited, 1);
+    assert_eq!(trace.hits_emitted, 1);
+    assert_eq!(trace.hits_rejected, 0);
+    assert_eq!(sink.len(), 1);
+    assert_eq!(
+        sink.as_slice()[0].subject,
+        DemoSubject("command.inspect_object")
+    );
 }

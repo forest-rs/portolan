@@ -4,13 +4,18 @@
 //! Leit-backed retrieval adapters for Portolan.
 //!
 //! The first slice is intentionally narrow:
-//! - textual lowering only
+//! - textual lowering plus external filter evaluation
 //! - one in-memory Leit index source
 //! - host-supplied mapping from Leit document IDs to Portolan subjects
 //!
 //! Callers usually build a [`LeitSource`] around an [`InMemoryIndex`], provide
-//! a [`SubjectMapper`] and optional [`HitEnricher`], then use it as a
-//! [`RetrievalSource`] directly or through Portolan's routing layer.
+//! a [`SubjectMapper`], then optionally replace the text lowerer, external
+//! filter lowerer, or hit enricher before using it as a [`RetrievalSource`]
+//! directly or through Portolan's routing layer.
+//!
+//! This crate intentionally uses Leit's external filter evaluator rather than
+//! its newer native structured predicate nodes. That keeps the Portolan seam
+//! narrow while Leit's in-memory backend support for native predicates settles.
 
 #![no_std]
 
@@ -20,9 +25,12 @@ extern crate alloc;
 extern crate std;
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::cell::RefCell;
 
-use leit_index::{ExecutionWorkspace, InMemoryIndex, SearchScorer};
+use leit_index::{
+    ExecutionWorkspace, FilterEvaluator, FilterSlotId, InMemoryIndex, NoFilter, SearchScorer,
+};
 use portolan_core::{
     Evidence, PortolanHit, RetrievalBudget, RetrievalContext, RetrievalOrigin, Score, SubjectRef,
 };
@@ -93,6 +101,137 @@ impl<Scope, Filter> QueryLowerer<Scope, Filter> for TextQueryLowerer {
             ParsedQuery::Text { text }
             | ParsedQuery::Scoped { text, .. }
             | ParsedQuery::Structured { text, .. } => text.clone(),
+        }
+    }
+}
+
+/// Builds a Leit filter evaluator from one Portolan query.
+///
+/// This is the filter-side counterpart to [`QueryLowerer`]. [`LeitSource`]
+/// asks a filter lowerer to produce the evaluator that Leit planning and
+/// execution will dispatch during one retrieval pass.
+pub trait FilterLowerer<Scope = (), Filter = ()> {
+    /// Evaluator returned for one borrowed query.
+    type Evaluator<'a>: FilterEvaluator<u32>
+    where
+        Self: 'a,
+        Scope: 'a,
+        Filter: 'a;
+
+    /// Lower a Portolan query into a Leit filter evaluator.
+    fn lower_filter<'a>(&'a self, query: &'a PortolanQuery<Scope, Filter>) -> Self::Evaluator<'a>;
+}
+
+/// Default filter lowerer that leaves Leit queries unfiltered.
+///
+/// [`LeitSource::new`] starts with this lowerer by default.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoFilterLowerer;
+
+impl<Scope, Filter> FilterLowerer<Scope, Filter> for NoFilterLowerer {
+    type Evaluator<'a>
+        = NoFilter
+    where
+        Self: 'a,
+        Scope: 'a,
+        Filter: 'a;
+
+    fn lower_filter<'a>(&'a self, _query: &'a PortolanQuery<Scope, Filter>) -> Self::Evaluator<'a> {
+        NoFilter
+    }
+}
+
+/// Host-defined structured filter that can evaluate one Leit document ID.
+///
+/// This is the narrow first Portolan-Leit filter seam. Each structured query
+/// filter becomes one external filter slot during planning and is evaluated
+/// against Leit document IDs during execution.
+pub trait DocFilter {
+    /// Return whether one Leit document id passes this filter.
+    fn matches_doc(&self, doc_id: u32) -> bool;
+}
+
+impl<F> DocFilter for &F
+where
+    F: DocFilter + ?Sized,
+{
+    fn matches_doc(&self, doc_id: u32) -> bool {
+        (*self).matches_doc(doc_id)
+    }
+}
+
+/// Leit filter evaluator over Portolan structured query filters.
+///
+/// Callers usually obtain this through [`StructuredFilterLowerer`] rather than
+/// constructing it directly.
+#[derive(Clone, Debug)]
+pub struct StructuredQueryFilterEvaluator<'a, Filter> {
+    filters: &'a [Filter],
+    slots: Vec<FilterSlotId>,
+}
+
+impl<'a, Filter> StructuredQueryFilterEvaluator<'a, Filter> {
+    /// Build one evaluator over a borrowed slice of query filters.
+    pub fn new(filters: &'a [Filter]) -> Self {
+        let slots = (0..filters.len())
+            .map(|index| {
+                FilterSlotId::new(
+                    u32::try_from(index).expect("structured query filter count exceeded u32"),
+                )
+            })
+            .collect();
+        Self { filters, slots }
+    }
+
+    fn empty() -> Self {
+        Self {
+            filters: &[],
+            slots: Vec::new(),
+        }
+    }
+}
+
+impl<Filter> FilterEvaluator<u32> for StructuredQueryFilterEvaluator<'_, Filter>
+where
+    Filter: DocFilter,
+{
+    fn evaluate(&self, slot: FilterSlotId, id: &u32) -> bool {
+        let Some(filter) = self.filters.get(slot.as_u32() as usize) else {
+            return false;
+        };
+        filter.matches_doc(*id)
+    }
+
+    fn slots(&self) -> &[FilterSlotId] {
+        &self.slots
+    }
+}
+
+/// Lower Portolan structured query filters into Leit external filter slots.
+///
+/// This supports Portolan's current host-defined query filters without relying
+/// on Leit's native structured predicate execution, which still requires
+/// columnar storage.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StructuredFilterLowerer;
+
+impl<Scope, Filter> FilterLowerer<Scope, Filter> for StructuredFilterLowerer
+where
+    Filter: DocFilter,
+{
+    type Evaluator<'a>
+        = StructuredQueryFilterEvaluator<'a, Filter>
+    where
+        Self: 'a,
+        Scope: 'a,
+        Filter: 'a;
+
+    fn lower_filter<'a>(&'a self, query: &'a PortolanQuery<Scope, Filter>) -> Self::Evaluator<'a> {
+        match &query.parsed {
+            ParsedQuery::Structured { filters, .. } => StructuredQueryFilterEvaluator::new(filters),
+            ParsedQuery::Text { .. } | ParsedQuery::Scoped { .. } => {
+                StructuredQueryFilterEvaluator::empty()
+            }
         }
     }
 }
@@ -287,16 +426,23 @@ impl<S: SubjectRef, A, E> HitEnricher<S, A, E> for NoopHitEnricher {
 /// the lowerer or enricher before using it as a [`RetrievalSource`] or staged
 /// source.
 #[derive(Debug)]
-pub struct LeitSource<'a, Mapper, Lowerer = TextQueryLowerer, Enricher = NoopHitEnricher> {
+pub struct LeitSource<
+    'a,
+    Mapper,
+    Lowerer = TextQueryLowerer,
+    FilterLowerer = NoFilterLowerer,
+    Enricher = NoopHitEnricher,
+> {
     index: &'a InMemoryIndex,
     workspace: RefCell<ExecutionWorkspace>,
     mapper: Mapper,
     lowerer: Lowerer,
+    filter_lowerer: FilterLowerer,
     enricher: Enricher,
     scorer: SearchScorer,
 }
 
-impl<'a, Mapper> LeitSource<'a, Mapper, TextQueryLowerer, NoopHitEnricher> {
+impl<'a, Mapper> LeitSource<'a, Mapper, TextQueryLowerer, NoFilterLowerer, NoopHitEnricher> {
     /// Create a new Leit-backed source with the default textual lowerer.
     ///
     /// This is the usual constructor for materialized Portolan retrieval over
@@ -307,13 +453,16 @@ impl<'a, Mapper> LeitSource<'a, Mapper, TextQueryLowerer, NoopHitEnricher> {
             workspace: RefCell::new(ExecutionWorkspace::new()),
             mapper,
             lowerer: TextQueryLowerer,
+            filter_lowerer: NoFilterLowerer,
             enricher: NoopHitEnricher,
             scorer,
         }
     }
 }
 
-impl<'a, Mapper, Lowerer, Enricher> LeitSource<'a, Mapper, Lowerer, Enricher> {
+impl<'a, Mapper, Lowerer, FilterLowerer, Enricher>
+    LeitSource<'a, Mapper, Lowerer, FilterLowerer, Enricher>
+{
     /// Replace the query lowerer.
     ///
     /// Use this when the host wants a custom lowering strategy from
@@ -321,12 +470,32 @@ impl<'a, Mapper, Lowerer, Enricher> LeitSource<'a, Mapper, Lowerer, Enricher> {
     pub fn with_lowerer<NewLowerer>(
         self,
         lowerer: NewLowerer,
-    ) -> LeitSource<'a, Mapper, NewLowerer, Enricher> {
+    ) -> LeitSource<'a, Mapper, NewLowerer, FilterLowerer, Enricher> {
         LeitSource {
             index: self.index,
             workspace: self.workspace,
             mapper: self.mapper,
             lowerer,
+            filter_lowerer: self.filter_lowerer,
+            enricher: self.enricher,
+            scorer: self.scorer,
+        }
+    }
+
+    /// Replace the external filter lowerer.
+    ///
+    /// Use this when the host wants Portolan structured query filters to drive
+    /// Leit external filter execution.
+    pub fn with_filter_lowerer<NewFilterLowerer>(
+        self,
+        filter_lowerer: NewFilterLowerer,
+    ) -> LeitSource<'a, Mapper, Lowerer, NewFilterLowerer, Enricher> {
+        LeitSource {
+            index: self.index,
+            workspace: self.workspace,
+            mapper: self.mapper,
+            lowerer: self.lowerer,
+            filter_lowerer,
             enricher: self.enricher,
             scorer: self.scorer,
         }
@@ -339,24 +508,27 @@ impl<'a, Mapper, Lowerer, Enricher> LeitSource<'a, Mapper, Lowerer, Enricher> {
     pub fn with_enricher<NewEnricher>(
         self,
         enricher: NewEnricher,
-    ) -> LeitSource<'a, Mapper, Lowerer, NewEnricher> {
+    ) -> LeitSource<'a, Mapper, Lowerer, FilterLowerer, NewEnricher> {
         LeitSource {
             index: self.index,
             workspace: self.workspace,
             mapper: self.mapper,
             lowerer: self.lowerer,
+            filter_lowerer: self.filter_lowerer,
             enricher,
             scorer: self.scorer,
         }
     }
 }
 
-impl<'a, Mapper, Lowerer, Enricher, S, Scope, Filter, Context, A, E>
-    RetrievalSource<S, Scope, Filter, Context, A, E> for LeitSource<'a, Mapper, Lowerer, Enricher>
+impl<'a, Mapper, Lowerer, FilterLowerer, Enricher, S, Scope, Filter, Context, A, E>
+    RetrievalSource<S, Scope, Filter, Context, A, E>
+    for LeitSource<'a, Mapper, Lowerer, FilterLowerer, Enricher>
 where
     S: SubjectRef,
     Mapper: SubjectMapper<S>,
     Lowerer: QueryLowerer<Scope, Filter>,
+    FilterLowerer: self::FilterLowerer<Scope, Filter>,
     Enricher: HitEnricher<S, A, E>,
 {
     fn retrieve_into(
@@ -367,12 +539,13 @@ where
         out: &mut dyn CandidateSink<S, A, E>,
     ) {
         let lowered = self.lowerer.lower_query(query);
+        let filter = self.filter_lowerer.lower_filter(query);
         let limit = budget.max_candidates_per_source as usize;
 
         if let Ok(hits) =
             self.workspace
                 .borrow_mut()
-                .search(self.index, &lowered, limit, self.scorer)
+                .search(self.index, &lowered, limit, self.scorer, &filter)
         {
             for hit in hits {
                 if let Some(subject) = self.mapper.map_subject(hit.id) {
@@ -390,17 +563,29 @@ where
 mod tests {
     use alloc::vec;
 
+    use leit_index::{FilterEvaluator, FilterSlotId};
     use portolan_core::{
         Affordance, FieldId, PortolanHit, RetrievalOrigin, Score, StandardAffordance,
     };
+    use portolan_query::{ParsedQuery, PortolanQuery};
     use portolan_schema::{MaterializedField, ProjectionCatalog, SubjectProjection};
 
     use super::{
-        CatalogHitEnricher, CatalogSubjectMapper, FirstFieldEvidence, HitEnricher, SubjectMapper,
+        CatalogHitEnricher, CatalogSubjectMapper, DocFilter, FilterLowerer, FirstFieldEvidence,
+        HitEnricher, StructuredFilterLowerer, SubjectMapper,
     };
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     struct DemoSubject(&'static str);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct AcceptOnly(u32);
+
+    impl DocFilter for AcceptOnly {
+        fn matches_doc(&self, doc_id: u32) -> bool {
+            self.0 == doc_id
+        }
+    }
 
     #[test]
     fn catalog_helpers_map_subjects_and_enrich_hits() {
@@ -463,5 +648,37 @@ mod tests {
         assert_eq!(hit.evidence[0].field, Some(FieldId::new(7)));
         assert_eq!(hit.evidence[0].contribution, Score::new(0.75));
         assert_eq!(hit.evidence[0].kind, "projection");
+    }
+
+    #[test]
+    fn structured_filter_lowerer_assigns_external_slots() {
+        let query =
+            PortolanQuery::<(), AcceptOnly>::structured(vec![AcceptOnly(2), AcceptOnly(4)], "x");
+
+        let evaluator = StructuredFilterLowerer.lower_filter(&query);
+
+        assert_eq!(
+            evaluator.slots(),
+            &[FilterSlotId::new(0), FilterSlotId::new(1)]
+        );
+        assert!(evaluator.evaluate(FilterSlotId::new(0), &2));
+        assert!(!evaluator.evaluate(FilterSlotId::new(0), &4));
+        assert!(evaluator.evaluate(FilterSlotId::new(1), &4));
+        assert!(!evaluator.evaluate(FilterSlotId::new(1), &2));
+    }
+
+    #[test]
+    fn structured_filter_lowerer_ignores_plain_text_queries() {
+        let query = PortolanQuery::<(), AcceptOnly>::new(
+            "camera",
+            ParsedQuery::Text {
+                text: "camera".into(),
+            },
+        );
+
+        let evaluator = StructuredFilterLowerer.lower_filter(&query);
+
+        assert!(evaluator.slots().is_empty());
+        assert!(!evaluator.evaluate(FilterSlotId::new(0), &1));
     }
 }

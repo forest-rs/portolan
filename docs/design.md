@@ -124,7 +124,9 @@ lexical indexing, canonical world state, or host action execution.
   - Explicitly does not own source-specific lowering or host action execution.
 - `portolan_leit`
   - Owns lowering from Portolan query envelopes into `leit_*` textual retrieval
-    plus adapter seams from projection catalogs back into typed Portolan hits.
+    plus the first external-filter seam for host-defined structured query
+    filters, along with adapter seams from projection catalogs back into typed
+    Portolan hits.
   - Explicitly does not own routing policy or Portolan-wide query semantics.
 - `portolan_integration_tests`
   - Owns cross-crate verification only.
@@ -134,7 +136,9 @@ lexical indexing, canonical world state, or host action execution.
 - `portolan_ingest`
   - Incremental updates and materialization workflows.
 - `portolan_filter`
-  - Structured filters and faceting above the small query envelope.
+  - Richer structured filters and faceting above the small query envelope.
+  - Explicitly does not need to land before Portolan can drive Leit's current
+    external filter evaluator.
 
 ## Dependency rules
 
@@ -173,3 +177,6 @@ The first implementation slice should prove four things:
 - If async is forced into the first trait boundary, the calm core becomes heavy.
 - If Portolan redefines too much of Leit's retrieval vocabulary, the layering
   will become blurry.
+- If Portolan assumes Leit's native structured predicates are ready before the
+  in-memory backend can execute them, it will lock the query model to a lower
+  layer that is still moving.

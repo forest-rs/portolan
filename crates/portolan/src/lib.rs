@@ -26,6 +26,10 @@
 //!   and affordances
 //! - resolves selected [`Affordance`] values back into host actions
 //!
+//! When the `leit` feature is enabled, materialized sources can also carry
+//! small host-defined structured filters through Portolan and lower them into
+//! Leit's current external filter evaluator.
+//!
 //! If you already have a search backend but still need to combine it with live
 //! application state, verification, and surface-facing actions, this crate is
 //! the layer above that backend.
