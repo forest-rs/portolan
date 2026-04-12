@@ -70,10 +70,11 @@ That means a surface can ask for "camera" and receive results like:
 Portolan is useful when not everything is fully indexed all the time and when
 results need to stay connected to live host state.
 
-Today, Portolan's Leit adapter can also lower host-defined structured query
-filters into Leit external filter slots. That is enough for a first filter
-story over materialized sources without committing Portolan to Leit's newer
-native structured predicate path before that backend support settles.
+Today, Portolan's Leit adapter can also lower conjunctive leaf predicates from
+host-defined structured filter programs into Leit external filter slots. That
+is enough for a first filter story over materialized sources without
+committing Portolan to Leit's newer native structured predicate path before
+that backend support settles.
 
 ## A Short Example
 
@@ -152,6 +153,7 @@ That applies to:
 
 - `portolan`
 - `portolan_core`
+- `portolan_filter`
 - `portolan_schema`
 - `portolan_query`
 - `portolan_source`
@@ -163,6 +165,7 @@ Its tests run under `std`.
 
 - `portolan`: curated facade crate and preferred entry point for the main retrieval workflow
 - `portolan_core`: typed hits, affordances, provenance, budgets, and resolver seams
+- `portolan_filter`: arena-based structured filter programs shared across source kinds
 - `portolan_ingest`: materialization from projected subjects into retrieval backends
 - `portolan_leit`: adapters that lower Portolan retrieval into `leit_*`
 - `portolan_live`: live query sessions, patch events, and multi-source coordination
@@ -181,15 +184,12 @@ dev-dependencies.
 - `examples/basic_routing`: Leit-backed plus contextual routing over projected subjects
 - `examples/command_palette`: a host-facing command palette API built on the `portolan` facade
 - `examples/live_session`: session-based progressive retrieval with incremental patches
-- `examples/virtual_workset`: Leit-backed plus visible-workset virtual retrieval
+- `examples/virtual_workset`: Leit-backed plus visible-workset virtual retrieval with one shared filter program
 
-## Planned crates
+## Planned work
 
-The intended family is broader than the first slice:
-
-- `portolan_schema`: subject and field projection contracts
-- `portolan_ingest`: incremental projection and materialization workflows
-- `portolan_filter`: structured filters, facets, and metadata constraints
+- richer filter and facet APIs above the current `portolan_filter` program shape
+- incremental ingest updates beyond the current catalog-to-index helpers
 
 ## Current status
 
@@ -203,10 +203,10 @@ The current examples and helpers demonstrate the shape of explainability, but
 they do not yet guarantee backend-truth provenance for every evidence record.
 
 Leit-backed materialized retrieval now supports one narrow filter path:
-Portolan can lower host-defined structured query filters into Leit's external
-filter evaluator. Portolan does not yet depend on Leit's native structured
-predicate execution, so richer filter and facet APIs still belong to future
-`portolan_filter` work.
+Portolan can lower conjunctive leaf predicates from `portolan_filter` programs
+into Leit's external filter evaluator. Portolan does not yet depend on Leit's
+native structured predicate execution, so richer filter and facet APIs still
+belong to future work above the current filter crate.
 
 Verification now has a small ergonomic surface in `portolan_route`, and the
 command-palette example demonstrates composing host-truth checks without a

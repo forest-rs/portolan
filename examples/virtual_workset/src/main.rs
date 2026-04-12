@@ -13,8 +13,11 @@ use portolan_core::{
     Affordance, Evidence, PortolanHit, RetrievalBudget, RetrievalContext, RetrievalOrigin,
     StandardAffordance,
 };
+use portolan_filter::{FilterExpr, FilterPredicate, PredicateMatcher, ScalarValue};
 use portolan_ingest::{FieldAlias, build_leit_index};
-use portolan_leit::{CatalogHitEnricher, CatalogSubjectMapper, LeitSource};
+use portolan_leit::{
+    CatalogHitEnricher, CatalogSubjectMapper, LeitSource, StructuredFilterLowerer,
+};
 use portolan_query::{ParsedQuery, PortolanQuery};
 use portolan_route::{RetrievalRouter, RoutePlan, RouteStage, StagedRetrievalSource};
 use portolan_schema::{MaterializedField, ProjectSubject, ProjectionCatalog, SubjectProjection};
@@ -49,6 +52,30 @@ struct VisibleWorkset {
     entities: Vec<VisibleEntity>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DemoFilterField {
+    Kind,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct VisibleEntityMatcher;
+
+impl PredicateMatcher<VisibleEntity, DemoFilterField, ScalarValue> for VisibleEntityMatcher {
+    fn matches(
+        &self,
+        _item: &VisibleEntity,
+        predicate: &FilterPredicate<DemoFilterField, ScalarValue>,
+    ) -> bool {
+        match predicate {
+            FilterPredicate::Eq {
+                field: DemoFilterField::Kind,
+                value: ScalarValue::Str(kind),
+            } => kind == "entity",
+            _ => false,
+        }
+    }
+}
+
 type DemoContext = RetrievalContext<VisibleWorkset>;
 type DemoEvidence = &'static str;
 
@@ -77,12 +104,19 @@ impl ProjectSubject<CommandRecord, DemoSubject, StandardAffordance, CommandMetad
 
 struct VisibleWorksetSource;
 
-impl RetrievalSource<DemoSubject, (), (), VisibleWorkset, StandardAffordance, DemoEvidence>
-    for VisibleWorksetSource
+impl
+    RetrievalSource<
+        DemoSubject,
+        (),
+        FilterExpr<DemoFilterField>,
+        VisibleWorkset,
+        StandardAffordance,
+        DemoEvidence,
+    > for VisibleWorksetSource
 {
     fn retrieve_into(
         &self,
-        query: &PortolanQuery,
+        query: &PortolanQuery<(), FilterExpr<DemoFilterField>>,
         context: &DemoContext,
         budget: RetrievalBudget,
         out: &mut dyn CandidateSink<DemoSubject, StandardAffordance, DemoEvidence>,
@@ -110,6 +144,12 @@ impl RetrievalSource<DemoSubject, (), (), VisibleWorkset, StandardAffordance, De
                 continue;
             }
 
+            if let ParsedQuery::Structured { filter, .. } = &query.parsed
+                && !filter.matches(entity, &VisibleEntityMatcher)
+            {
+                continue;
+            }
+
             matches += 1;
             out.push(
                 PortolanHit::new(
@@ -127,8 +167,15 @@ impl RetrievalSource<DemoSubject, (), (), VisibleWorkset, StandardAffordance, De
     }
 }
 
-impl StagedRetrievalSource<DemoSubject, (), (), VisibleWorkset, StandardAffordance, DemoEvidence>
-    for VisibleWorksetSource
+impl
+    StagedRetrievalSource<
+        DemoSubject,
+        (),
+        FilterExpr<DemoFilterField>,
+        VisibleWorkset,
+        StandardAffordance,
+        DemoEvidence,
+    > for VisibleWorksetSource
 {
     fn stage(&self) -> RouteStage {
         RouteStage::Virtual
@@ -145,14 +192,28 @@ impl<Inner> MaterializedSource<Inner> {
     }
 }
 
-impl<Inner> RetrievalSource<DemoSubject, (), (), VisibleWorkset, StandardAffordance, DemoEvidence>
-    for MaterializedSource<Inner>
+impl<Inner>
+    RetrievalSource<
+        DemoSubject,
+        (),
+        FilterExpr<DemoFilterField>,
+        VisibleWorkset,
+        StandardAffordance,
+        DemoEvidence,
+    > for MaterializedSource<Inner>
 where
-    Inner: RetrievalSource<DemoSubject, (), (), VisibleWorkset, StandardAffordance, DemoEvidence>,
+    Inner: RetrievalSource<
+            DemoSubject,
+            (),
+            FilterExpr<DemoFilterField>,
+            VisibleWorkset,
+            StandardAffordance,
+            DemoEvidence,
+        >,
 {
     fn retrieve_into(
         &self,
-        query: &PortolanQuery,
+        query: &PortolanQuery<(), FilterExpr<DemoFilterField>>,
         context: &DemoContext,
         budget: RetrievalBudget,
         out: &mut dyn CandidateSink<DemoSubject, StandardAffordance, DemoEvidence>,
@@ -162,10 +223,23 @@ where
 }
 
 impl<Inner>
-    StagedRetrievalSource<DemoSubject, (), (), VisibleWorkset, StandardAffordance, DemoEvidence>
-    for MaterializedSource<Inner>
+    StagedRetrievalSource<
+        DemoSubject,
+        (),
+        FilterExpr<DemoFilterField>,
+        VisibleWorkset,
+        StandardAffordance,
+        DemoEvidence,
+    > for MaterializedSource<Inner>
 where
-    Inner: RetrievalSource<DemoSubject, (), (), VisibleWorkset, StandardAffordance, DemoEvidence>,
+    Inner: RetrievalSource<
+            DemoSubject,
+            (),
+            FilterExpr<DemoFilterField>,
+            VisibleWorkset,
+            StandardAffordance,
+            DemoEvidence,
+        >,
 {
     fn stage(&self) -> RouteStage {
         RouteStage::Materialized
@@ -262,6 +336,15 @@ fn main() {
             CatalogSubjectMapper::new(&catalog),
             SearchScorer::bm25(),
         )
+        .with_filter_lowerer(StructuredFilterLowerer::new(
+            |predicate: &FilterPredicate<DemoFilterField, ScalarValue>, _doc_id| match predicate {
+                FilterPredicate::Eq {
+                    field: DemoFilterField::Kind,
+                    value: ScalarValue::Str(kind),
+                } => kind == "command",
+                _ => false,
+            },
+        ))
         .with_enricher(
             CatalogHitEnricher::new(&catalog).with_first_field_evidence("materialized_projection"),
         ),
@@ -273,7 +356,13 @@ fn main() {
     ];
     let router = RetrievalRouter::new();
     let plan = RoutePlan::standard();
-    let query = PortolanQuery::<(), ()>::text("camera");
+    let query = PortolanQuery::<(), FilterExpr<DemoFilterField>>::structured(
+        FilterExpr::from_predicate(FilterPredicate::Eq {
+            field: DemoFilterField::Kind,
+            value: ScalarValue::Str("entity".into()),
+        }),
+        "camera",
+    );
     let budget = RetrievalBudget {
         max_candidates_per_source: 64,
         max_virtual_expansions: 2,
@@ -307,6 +396,7 @@ fn main() {
     }
     println!();
     println!("2. Route one query across materialized and virtual sources");
+    println!("   - filter: kind = entity");
     println!(
         "   - stage order: {} -> {} -> {}",
         stage_label(plan.stages()[0]),

@@ -17,6 +17,7 @@ default = ["std"]
 std = [
     "leit_index/std",
     "portolan_core/std",
+    "portolan_filter/std",
     "portolan_query/std",
     "portolan_schema/std",
     "portolan_source/std",
@@ -25,6 +26,7 @@ std = [
 [dependencies]
 leit_index = { workspace = true }
 portolan_core = { workspace = true }
+portolan_filter = { workspace = true }
 portolan_query = { workspace = true }
 portolan_schema = { workspace = true }
 portolan_source = { workspace = true }

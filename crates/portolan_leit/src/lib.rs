@@ -34,6 +34,7 @@ use leit_index::{
 use portolan_core::{
     Evidence, PortolanHit, RetrievalBudget, RetrievalContext, RetrievalOrigin, Score, SubjectRef,
 };
+use portolan_filter::{FilterExpr, FilterPredicate};
 use portolan_query::{ParsedQuery, PortolanQuery};
 use portolan_schema::{ProjectionCatalog, SubjectProjection};
 use portolan_source::{CandidateSink, RetrievalSource};
@@ -119,7 +120,15 @@ pub trait FilterLowerer<Scope = (), Filter = ()> {
         Filter: 'a;
 
     /// Lower a Portolan query into a Leit filter evaluator.
-    fn lower_filter<'a>(&'a self, query: &'a PortolanQuery<Scope, Filter>) -> Self::Evaluator<'a>;
+    ///
+    /// Returning `None` means this lowerer cannot faithfully lower the query's
+    /// structured filter shape into the current backend. [`LeitSource`] treats
+    /// that conservatively and emits no hits rather than silently dropping the
+    /// filter.
+    fn lower_filter<'a>(
+        &'a self,
+        query: &'a PortolanQuery<Scope, Filter>,
+    ) -> Option<Self::Evaluator<'a>>;
 }
 
 /// Default filter lowerer that leaves Leit queries unfiltered.
@@ -136,70 +145,81 @@ impl<Scope, Filter> FilterLowerer<Scope, Filter> for NoFilterLowerer {
         Scope: 'a,
         Filter: 'a;
 
-    fn lower_filter<'a>(&'a self, _query: &'a PortolanQuery<Scope, Filter>) -> Self::Evaluator<'a> {
-        NoFilter
+    fn lower_filter<'a>(
+        &'a self,
+        _query: &'a PortolanQuery<Scope, Filter>,
+    ) -> Option<Self::Evaluator<'a>> {
+        Some(NoFilter)
     }
 }
 
-/// Host-defined structured filter that can evaluate one Leit document ID.
+/// Evaluates one filter predicate against one Leit document id.
 ///
-/// This is the narrow first Portolan-Leit filter seam. Each structured query
-/// filter becomes one external filter slot during planning and is evaluated
-/// against Leit document IDs during execution.
-pub trait DocFilter {
-    /// Return whether one Leit document id passes this filter.
-    fn matches_doc(&self, doc_id: u32) -> bool;
+/// [`StructuredFilterLowerer`] uses this trait when Portolan carries one
+/// [`FilterExpr`]. Each supported leaf predicate becomes one Leit external
+/// filter slot during planning, and the matcher evaluates that predicate
+/// against a candidate document id during execution.
+pub trait DocPredicateMatcher<Field, Value> {
+    /// Return whether one Leit document id satisfies one predicate.
+    fn matches_doc(&self, predicate: &FilterPredicate<Field, Value>, doc_id: u32) -> bool;
 }
 
-impl<F> DocFilter for &F
+impl<Field, Value, F> DocPredicateMatcher<Field, Value> for F
 where
-    F: DocFilter + ?Sized,
+    F: Fn(&FilterPredicate<Field, Value>, u32) -> bool,
 {
-    fn matches_doc(&self, doc_id: u32) -> bool {
-        (*self).matches_doc(doc_id)
+    fn matches_doc(&self, predicate: &FilterPredicate<Field, Value>, doc_id: u32) -> bool {
+        self(predicate, doc_id)
     }
 }
 
-/// Leit filter evaluator over Portolan structured query filters.
+/// Leit filter evaluator over Portolan structured filter predicates.
 ///
 /// Callers usually obtain this through [`StructuredFilterLowerer`] rather than
 /// constructing it directly.
-#[derive(Clone, Debug)]
-pub struct StructuredQueryFilterEvaluator<'a, Filter> {
-    filters: &'a [Filter],
+#[derive(Debug)]
+pub struct StructuredQueryFilterEvaluator<'a, Field, Value, Matcher> {
+    predicates: Vec<&'a FilterPredicate<Field, Value>>,
+    matcher: &'a Matcher,
     slots: Vec<FilterSlotId>,
 }
 
-impl<'a, Filter> StructuredQueryFilterEvaluator<'a, Filter> {
-    /// Build one evaluator over a borrowed slice of query filters.
-    pub fn new(filters: &'a [Filter]) -> Self {
-        let slots = (0..filters.len())
+impl<'a, Field, Value, Matcher> StructuredQueryFilterEvaluator<'a, Field, Value, Matcher> {
+    /// Build one evaluator over borrowed conjunctive predicates.
+    pub fn new(predicates: Vec<&'a FilterPredicate<Field, Value>>, matcher: &'a Matcher) -> Self {
+        let slots = (0..predicates.len())
             .map(|index| {
                 FilterSlotId::new(
-                    u32::try_from(index).expect("structured query filter count exceeded u32"),
+                    u32::try_from(index).expect("conjunctive filter predicate count exceeded u32"),
                 )
             })
             .collect();
-        Self { filters, slots }
+        Self {
+            predicates,
+            matcher,
+            slots,
+        }
     }
 
-    fn empty() -> Self {
+    fn empty(matcher: &'a Matcher) -> Self {
         Self {
-            filters: &[],
+            predicates: Vec::new(),
+            matcher,
             slots: Vec::new(),
         }
     }
 }
 
-impl<Filter> FilterEvaluator<u32> for StructuredQueryFilterEvaluator<'_, Filter>
+impl<Field, Value, Matcher> FilterEvaluator<u32>
+    for StructuredQueryFilterEvaluator<'_, Field, Value, Matcher>
 where
-    Filter: DocFilter,
+    Matcher: DocPredicateMatcher<Field, Value>,
 {
     fn evaluate(&self, slot: FilterSlotId, id: &u32) -> bool {
-        let Some(filter) = self.filters.get(slot.as_u32() as usize) else {
+        let Some(predicate) = self.predicates.get(slot.as_u32() as usize) else {
             return false;
         };
-        filter.matches_doc(*id)
+        self.matcher.matches_doc(predicate, *id)
     }
 
     fn slots(&self) -> &[FilterSlotId] {
@@ -207,30 +227,48 @@ where
     }
 }
 
-/// Lower Portolan structured query filters into Leit external filter slots.
+/// Lower supported Portolan structured filter programs into Leit external slots.
 ///
-/// This supports Portolan's current host-defined query filters without relying
-/// on Leit's native structured predicate execution, which still requires
-/// columnar storage.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct StructuredFilterLowerer;
+/// This supports Portolan's current host-defined filter programs without
+/// relying on Leit's native structured predicate execution, which still
+/// requires columnar storage. The supported subset is intentionally narrow:
+/// one predicate or an `All(...)` of leaf predicates.
+#[derive(Clone, Debug)]
+pub struct StructuredFilterLowerer<Matcher> {
+    matcher: Matcher,
+}
 
-impl<Scope, Filter> FilterLowerer<Scope, Filter> for StructuredFilterLowerer
+impl<Matcher> StructuredFilterLowerer<Matcher> {
+    /// Create one structured filter lowerer from a document predicate matcher.
+    pub const fn new(matcher: Matcher) -> Self {
+        Self { matcher }
+    }
+}
+
+impl<Scope, Field, Value, Matcher> FilterLowerer<Scope, FilterExpr<Field, Value>>
+    for StructuredFilterLowerer<Matcher>
 where
-    Filter: DocFilter,
+    Matcher: DocPredicateMatcher<Field, Value>,
 {
     type Evaluator<'a>
-        = StructuredQueryFilterEvaluator<'a, Filter>
+        = StructuredQueryFilterEvaluator<'a, Field, Value, Matcher>
     where
         Self: 'a,
         Scope: 'a,
-        Filter: 'a;
+        Field: 'a,
+        Value: 'a;
 
-    fn lower_filter<'a>(&'a self, query: &'a PortolanQuery<Scope, Filter>) -> Self::Evaluator<'a> {
+    fn lower_filter<'a>(
+        &'a self,
+        query: &'a PortolanQuery<Scope, FilterExpr<Field, Value>>,
+    ) -> Option<Self::Evaluator<'a>> {
         match &query.parsed {
-            ParsedQuery::Structured { filters, .. } => StructuredQueryFilterEvaluator::new(filters),
+            ParsedQuery::Structured { filter, .. } => Some(StructuredQueryFilterEvaluator::new(
+                filter.collect_conjunctive_predicates().ok()?,
+                &self.matcher,
+            )),
             ParsedQuery::Text { .. } | ParsedQuery::Scoped { .. } => {
-                StructuredQueryFilterEvaluator::empty()
+                Some(StructuredQueryFilterEvaluator::empty(&self.matcher))
             }
         }
     }
@@ -484,7 +522,7 @@ impl<'a, Mapper, Lowerer, FilterLowerer, Enricher>
 
     /// Replace the external filter lowerer.
     ///
-    /// Use this when the host wants Portolan structured query filters to drive
+    /// Use this when the host wants one structured filter program to drive
     /// Leit external filter execution.
     pub fn with_filter_lowerer<NewFilterLowerer>(
         self,
@@ -539,7 +577,9 @@ where
         out: &mut dyn CandidateSink<S, A, E>,
     ) {
         let lowered = self.lowerer.lower_query(query);
-        let filter = self.filter_lowerer.lower_filter(query);
+        let Some(filter) = self.filter_lowerer.lower_filter(query) else {
+            return;
+        };
         let limit = budget.max_candidates_per_source as usize;
 
         if let Ok(hits) =
@@ -567,23 +607,39 @@ mod tests {
     use portolan_core::{
         Affordance, FieldId, PortolanHit, RetrievalOrigin, Score, StandardAffordance,
     };
+    use portolan_filter::{FilterExpr, FilterPredicate, ScalarValue};
     use portolan_query::{ParsedQuery, PortolanQuery};
     use portolan_schema::{MaterializedField, ProjectionCatalog, SubjectProjection};
 
     use super::{
-        CatalogHitEnricher, CatalogSubjectMapper, DocFilter, FilterLowerer, FirstFieldEvidence,
-        HitEnricher, StructuredFilterLowerer, SubjectMapper,
+        CatalogHitEnricher, CatalogSubjectMapper, DocPredicateMatcher, FilterLowerer,
+        FirstFieldEvidence, HitEnricher, StructuredFilterLowerer, SubjectMapper,
     };
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     struct DemoSubject(&'static str);
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct AcceptOnly(u32);
+    enum DemoField {
+        DocId,
+    }
 
-    impl DocFilter for AcceptOnly {
-        fn matches_doc(&self, doc_id: u32) -> bool {
-            self.0 == doc_id
+    #[derive(Clone, Copy, Debug, Default)]
+    struct DemoMatcher;
+
+    impl DocPredicateMatcher<DemoField, ScalarValue> for DemoMatcher {
+        fn matches_doc(
+            &self,
+            predicate: &FilterPredicate<DemoField, ScalarValue>,
+            doc_id: u32,
+        ) -> bool {
+            match predicate {
+                FilterPredicate::Eq {
+                    field: DemoField::DocId,
+                    value: ScalarValue::U64(expected),
+                } => *expected == u64::from(doc_id),
+                _ => false,
+            }
         }
     }
 
@@ -652,10 +708,22 @@ mod tests {
 
     #[test]
     fn structured_filter_lowerer_assigns_external_slots() {
-        let query =
-            PortolanQuery::<(), AcceptOnly>::structured(vec![AcceptOnly(2), AcceptOnly(4)], "x");
+        let filter = FilterExpr::all_of([
+            FilterPredicate::Eq {
+                field: DemoField::DocId,
+                value: ScalarValue::U64(2),
+            },
+            FilterPredicate::Eq {
+                field: DemoField::DocId,
+                value: ScalarValue::U64(4),
+            },
+        ]);
+        let query = PortolanQuery::<(), FilterExpr<DemoField>>::structured(filter, "x");
 
-        let evaluator = StructuredFilterLowerer.lower_filter(&query);
+        let lowerer = StructuredFilterLowerer::new(DemoMatcher);
+        let evaluator = lowerer
+            .lower_filter(&query)
+            .expect("conjunctive leaf filters should lower");
 
         assert_eq!(
             evaluator.slots(),
@@ -669,16 +737,41 @@ mod tests {
 
     #[test]
     fn structured_filter_lowerer_ignores_plain_text_queries() {
-        let query = PortolanQuery::<(), AcceptOnly>::new(
+        let query = PortolanQuery::<(), FilterExpr<DemoField>>::new(
             "camera",
             ParsedQuery::Text {
                 text: "camera".into(),
             },
         );
 
-        let evaluator = StructuredFilterLowerer.lower_filter(&query);
+        let lowerer = StructuredFilterLowerer::new(DemoMatcher);
+        let evaluator = lowerer
+            .lower_filter(&query)
+            .expect("plain text queries should use an empty evaluator");
 
         assert!(evaluator.slots().is_empty());
         assert!(!evaluator.evaluate(FilterSlotId::new(0), &1));
+    }
+
+    #[test]
+    fn structured_filter_lowerer_rejects_unsupported_boolean_shapes() {
+        let mut arena = portolan_filter::FilterArena::new();
+        let left = arena.predicate(FilterPredicate::Eq {
+            field: DemoField::DocId,
+            value: ScalarValue::U64(2),
+        });
+        let right = arena.predicate(FilterPredicate::Eq {
+            field: DemoField::DocId,
+            value: ScalarValue::U64(4),
+        });
+        let root = arena.any([left, right]);
+        let filter = FilterExpr::try_from_parts(arena, root).expect("filter should validate");
+        let query = PortolanQuery::<(), FilterExpr<DemoField>>::structured(filter, "x");
+
+        assert!(
+            StructuredFilterLowerer::new(DemoMatcher)
+                .lower_filter(&query)
+                .is_none()
+        );
     }
 }

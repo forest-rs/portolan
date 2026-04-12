@@ -10,8 +10,9 @@ use portolan_core::{
     Affordance, Evidence, PortolanHit, RetrievalBudget, RetrievalContext, RetrievalOrigin,
     StandardAffordance,
 };
+use portolan_filter::{FilterExpr, FilterPredicate, ScalarValue};
 use portolan_leit::{
-    DocFilter, FilterLowerer as LeitFilterLowerer, LeitSource, NoFilterLowerer,
+    DocPredicateMatcher, FilterLowerer as LeitFilterLowerer, LeitSource, NoFilterLowerer,
     StructuredFilterLowerer,
 };
 use portolan_query::PortolanQuery;
@@ -23,6 +24,9 @@ use portolan_source::{CandidateBuffer, CandidateSink, RetrievalSource};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DemoSubject(&'static str);
+
+type DemoFilter = FilterExpr<DemoFilterField>;
+type FilteredDemoSourceRef<'a> = &'a dyn StagedRetrievalSource<DemoSubject, (), DemoFilter>;
 
 struct ContextSource;
 
@@ -180,11 +184,26 @@ where
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AcceptOnlyDoc(u32);
+enum DemoFilterField {
+    DocId,
+}
 
-impl DocFilter for AcceptOnlyDoc {
-    fn matches_doc(&self, doc_id: u32) -> bool {
-        self.0 == doc_id
+#[derive(Clone, Copy, Debug, Default)]
+struct DemoDocMatcher;
+
+impl DocPredicateMatcher<DemoFilterField, ScalarValue> for DemoDocMatcher {
+    fn matches_doc(
+        &self,
+        predicate: &FilterPredicate<DemoFilterField, ScalarValue>,
+        doc_id: u32,
+    ) -> bool {
+        match predicate {
+            FilterPredicate::Eq {
+                field: DemoFilterField::DocId,
+                value: ScalarValue::U64(expected),
+            } => *expected == u64::from(doc_id),
+            _ => false,
+        }
     }
 }
 
@@ -618,13 +637,16 @@ fn leit_source_applies_structured_query_filters_via_external_slots() {
             },
             SearchScorer::bm25(),
         )
-        .with_filter_lowerer(StructuredFilterLowerer),
+        .with_filter_lowerer(StructuredFilterLowerer::new(DemoDocMatcher)),
     );
-    let sources: [(
-        &str,
-        &dyn StagedRetrievalSource<DemoSubject, (), AcceptOnlyDoc>,
-    ); 1] = [("leit.materialized", &leit)];
-    let query = PortolanQuery::<(), AcceptOnlyDoc>::structured(vec![AcceptOnlyDoc(2)], "inspect");
+    let sources: [(&str, FilteredDemoSourceRef<'_>); 1] = [("leit.materialized", &leit)];
+    let query = PortolanQuery::<(), DemoFilter>::structured(
+        FilterExpr::from_predicate(FilterPredicate::Eq {
+            field: DemoFilterField::DocId,
+            value: ScalarValue::U64(2),
+        }),
+        "inspect",
+    );
     let router = RetrievalRouter::new();
     let mut sink = CandidateBuffer::<DemoSubject>::new();
 
@@ -646,4 +668,51 @@ fn leit_source_applies_structured_query_filters_via_external_slots() {
         sink.as_slice()[0].subject,
         DemoSubject("command.inspect_object")
     );
+}
+
+#[test]
+fn unsupported_structured_filter_shape_declines_leit_source() {
+    let index = test_index();
+    let leit = StagedLeitSource::new(
+        LeitSource::new(
+            &index,
+            |doc_id| match doc_id {
+                1 => Some(DemoSubject("command.open_scene")),
+                2 => Some(DemoSubject("command.inspect_object")),
+                _ => None,
+            },
+            SearchScorer::bm25(),
+        )
+        .with_filter_lowerer(StructuredFilterLowerer::new(DemoDocMatcher)),
+    );
+    let sources: [(&str, FilteredDemoSourceRef<'_>); 1] = [("leit.materialized", &leit)];
+    let mut arena = portolan_filter::FilterArena::new();
+    let left = arena.predicate(FilterPredicate::Eq {
+        field: DemoFilterField::DocId,
+        value: ScalarValue::U64(1),
+    });
+    let right = arena.predicate(FilterPredicate::Eq {
+        field: DemoFilterField::DocId,
+        value: ScalarValue::U64(2),
+    });
+    let root = arena.any([left, right]);
+    let query = PortolanQuery::<(), DemoFilter>::structured(
+        FilterExpr::try_from_parts(arena, root).expect("filter should validate"),
+        "inspect",
+    );
+    let router = RetrievalRouter::new();
+    let mut sink = CandidateBuffer::<DemoSubject>::new();
+
+    let trace = router.retrieve_traced(
+        RoutePlan::standard(),
+        &sources,
+        &query,
+        &RetrievalContext::default(),
+        RetrievalBudget::interactive_default(),
+        &mut sink,
+    );
+
+    assert_eq!(trace.sources_visited, 1);
+    assert_eq!(trace.hits_emitted, 0);
+    assert!(sink.is_empty());
 }
