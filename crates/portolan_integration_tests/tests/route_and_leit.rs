@@ -11,22 +11,20 @@ use portolan_core::{
     StandardAffordance,
 };
 use portolan_filter::{FilterExpr, FilterPredicate, ScalarValue};
-use portolan_leit::{
-    DocPredicateMatcher, FilterLowerer as LeitFilterLowerer, LeitSource, NoFilterLowerer,
-    StructuredFilterLowerer,
-};
+use portolan_leit::{DocPredicateMatcher, LeitSource, StructuredFilterLowerer};
 use portolan_query::PortolanQuery;
 use portolan_route::{
-    ReconciliationPolicy, RetrievalRouter, RoutePlan, RoutePolicy, RouteStage,
-    StagedRetrievalSource, VerificationOutcome,
+    HitCounts, HitVerifier, NoopHitVerifier, ReconciliationPolicy, RetrievalRouter, RouteOutcome,
+    RoutePolicy, RouteReport, RouteRequest, RouteSource, RouteStage, SourceStatus, StopReason,
+    VerificationOutcome,
 };
-use portolan_source::{CandidateBuffer, CandidateSink, RetrievalSource};
+use portolan_source::{CandidateSink, RetrievalSource};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DemoSubject(&'static str);
 
 type DemoFilter = FilterExpr<DemoFilterField>;
-type FilteredDemoSourceRef<'a> = &'a dyn StagedRetrievalSource<DemoSubject, (), DemoFilter>;
+type DemoRouteSource<'a, Filter = ()> = RouteSource<'a, &'static str, DemoSubject, (), Filter>;
 
 struct ContextSource;
 
@@ -45,12 +43,6 @@ impl RetrievalSource<DemoSubject> for ContextSource {
             affordances: vec![Affordance::new(StandardAffordance::Inspect)],
             origin: RetrievalOrigin::ContextCache,
         });
-    }
-}
-
-impl StagedRetrievalSource<DemoSubject> for ContextSource {
-    fn stage(&self) -> RouteStage {
-        RouteStage::Contextual
     }
 }
 
@@ -74,12 +66,6 @@ impl RetrievalSource<DemoSubject> for DuplicateContextSource {
     }
 }
 
-impl StagedRetrievalSource<DemoSubject> for DuplicateContextSource {
-    fn stage(&self) -> RouteStage {
-        RouteStage::Contextual
-    }
-}
-
 struct UniqueContextSource;
 
 impl RetrievalSource<DemoSubject> for UniqueContextSource {
@@ -100,12 +86,6 @@ impl RetrievalSource<DemoSubject> for UniqueContextSource {
     }
 }
 
-impl StagedRetrievalSource<DemoSubject> for UniqueContextSource {
-    fn stage(&self) -> RouteStage {
-        RouteStage::Contextual
-    }
-}
-
 struct BetterContextSource;
 
 impl RetrievalSource<DemoSubject> for BetterContextSource {
@@ -123,63 +103,6 @@ impl RetrievalSource<DemoSubject> for BetterContextSource {
             affordances: vec![Affordance::new(StandardAffordance::Inspect)],
             origin: RetrievalOrigin::ContextCache,
         });
-    }
-}
-
-impl StagedRetrievalSource<DemoSubject> for BetterContextSource {
-    fn stage(&self) -> RouteStage {
-        RouteStage::Contextual
-    }
-}
-
-struct StagedLeitSource<
-    'a,
-    Mapper,
-    Lowerer = portolan_leit::TextQueryLowerer,
-    FilterBuilder = NoFilterLowerer,
-    Enricher = portolan_leit::NoopHitEnricher,
-> {
-    inner: LeitSource<'a, Mapper, Lowerer, FilterBuilder, Enricher>,
-}
-
-impl<'a, Mapper, Lowerer, FilterBuilder, Enricher>
-    StagedLeitSource<'a, Mapper, Lowerer, FilterBuilder, Enricher>
-{
-    fn new(inner: LeitSource<'a, Mapper, Lowerer, FilterBuilder, Enricher>) -> Self {
-        Self { inner }
-    }
-}
-
-impl<'a, Mapper, Lowerer, FilterBuilder, Enricher, Filter> RetrievalSource<DemoSubject, (), Filter>
-    for StagedLeitSource<'a, Mapper, Lowerer, FilterBuilder, Enricher>
-where
-    Mapper: Fn(u32) -> Option<DemoSubject>,
-    Lowerer: portolan_leit::QueryLowerer<(), Filter>,
-    FilterBuilder: LeitFilterLowerer<(), Filter>,
-    Enricher: portolan_leit::HitEnricher<DemoSubject>,
-{
-    fn retrieve_into(
-        &self,
-        query: &PortolanQuery<(), Filter>,
-        context: &RetrievalContext,
-        budget: RetrievalBudget,
-        out: &mut dyn CandidateSink<DemoSubject>,
-    ) {
-        self.inner.retrieve_into(query, context, budget, out);
-    }
-}
-
-impl<'a, Mapper, Lowerer, FilterBuilder, Enricher, Filter>
-    StagedRetrievalSource<DemoSubject, (), Filter>
-    for StagedLeitSource<'a, Mapper, Lowerer, FilterBuilder, Enricher>
-where
-    Mapper: Fn(u32) -> Option<DemoSubject>,
-    Lowerer: portolan_leit::QueryLowerer<(), Filter>,
-    FilterBuilder: LeitFilterLowerer<(), Filter>,
-    Enricher: portolan_leit::HitEnricher<DemoSubject>,
-{
-    fn stage(&self) -> RouteStage {
-        RouteStage::Materialized
     }
 }
 
@@ -224,188 +147,209 @@ fn test_index() -> InMemoryIndex {
     builder.build_index()
 }
 
-#[test]
-fn routes_materialized_sources_before_contextual_sources() {
-    let index = test_index();
-    let leit = StagedLeitSource::new(
-        LeitSource::new(
-            &index,
-            |doc_id| match doc_id {
-                1 => Some(DemoSubject("command.open_scene")),
-                2 => Some(DemoSubject("command.inspect_object")),
-                _ => None,
-            },
-            SearchScorer::bm25(),
-        )
-        .with_enricher(|doc_id, hit: &mut PortolanHit<DemoSubject>| {
-            hit.affordances = vec![Affordance::new(StandardAffordance::Execute)];
-            hit.push_evidence(Evidence::new(hit.score, ()).with_field(FieldId::new(1)));
-            if doc_id == 1 {
-                hit.origin = RetrievalOrigin::Derived;
-            }
-        }),
-    );
-    let context = ContextSource;
-    let sources: [(&str, &dyn StagedRetrievalSource<DemoSubject>); 2] =
-        [("leit.materialized", &leit), ("context.recent", &context)];
-    let query = PortolanQuery::<(), ()>::text("open");
-    let router = RetrievalRouter::new();
-    let mut sink = CandidateBuffer::<DemoSubject>::new();
-
-    let trace = router.retrieve_traced(
-        RoutePlan::standard(),
-        &sources,
-        &query,
-        &RetrievalContext::default(),
-        RetrievalBudget::interactive_default(),
-        &mut sink,
-    );
-
-    assert_eq!(trace.sources_visited, 2);
-    assert_eq!(trace.stages_visited, 2);
-    assert_eq!(trace.hits_emitted, 2);
-    assert_eq!(trace.hits_rejected, 0);
-    assert!(trace.stop_reason.is_none());
-    assert_eq!(trace.stages.len(), 2);
-    assert_eq!(trace.stages[0].stage, RouteStage::Materialized);
-    assert_eq!(trace.stages[0].sources_visited, 1);
-    assert_eq!(trace.stages[0].hits_emitted, 1);
-    assert_eq!(trace.stages[1].stage, RouteStage::Contextual);
-    assert_eq!(trace.stages[1].sources_visited, 1);
-    assert_eq!(trace.stages[1].hits_emitted, 1);
-    assert_eq!(trace.visits.len(), 2);
-    assert_eq!(trace.visits[0].source, "leit.materialized");
-    assert_eq!(trace.visits[1].source, "context.recent");
-    assert_eq!(sink.len(), 2);
-    assert_eq!(
-        sink.as_slice()[0].subject,
-        DemoSubject("command.open_scene")
-    );
-    assert_eq!(sink.as_slice()[0].origin, RetrievalOrigin::Derived);
-    assert_eq!(sink.as_slice()[0].affordances.len(), 1);
-    assert_eq!(sink.as_slice()[0].evidence.len(), 1);
-    assert_eq!(sink.as_slice()[1].subject, DemoSubject("context.recent"));
-    assert_eq!(sink.as_slice()[1].origin, RetrievalOrigin::ContextCache);
-}
-
-#[test]
-fn stops_after_stage_hit_limit_before_later_stages() {
-    let index = test_index();
-    let leit = StagedLeitSource::new(
-        LeitSource::new(
-            &index,
-            |doc_id| match doc_id {
-                1 => Some(DemoSubject("command.open_scene")),
-                2 => Some(DemoSubject("command.inspect_object")),
-                _ => None,
-            },
-            SearchScorer::bm25(),
-        )
-        .with_enricher(|_doc_id, hit: &mut PortolanHit<DemoSubject>| {
-            hit.affordances = vec![Affordance::new(StandardAffordance::Execute)];
-        }),
-    );
-    let context = ContextSource;
-    let sources: [(&str, &dyn StagedRetrievalSource<DemoSubject>); 2] =
-        [("leit.materialized", &leit), ("context.recent", &context)];
-    let query = PortolanQuery::<(), ()>::text("open");
-    let router = RetrievalRouter::new();
-    let mut sink = CandidateBuffer::<DemoSubject>::new();
-
-    let trace = router.retrieve_traced_with_policy(
-        RoutePlan::standard(),
-        RoutePolicy {
-            stop_after_stage_hits: Some(1),
-            stop_after_total_hits: None,
-            reconciliation_policy: ReconciliationPolicy::RetainAll,
-        },
-        &sources,
-        &query,
-        &RetrievalContext::default(),
-        RetrievalBudget::interactive_default(),
-        &mut sink,
-    );
-
-    assert_eq!(trace.sources_visited, 1);
-    assert_eq!(trace.stages_visited, 1);
-    assert_eq!(trace.hits_emitted, 1);
-    assert_eq!(trace.hits_rejected, 0);
-    assert_eq!(trace.visits.len(), 1);
-    assert_eq!(trace.stages.len(), 1);
-    assert_eq!(trace.stages[0].stage, RouteStage::Materialized);
-    assert_eq!(trace.stages[0].hits_emitted, 1);
-    assert_eq!(
-        trace.stop_reason,
-        Some(portolan_observe::StopReason::StageHitLimitReached {
-            stage: RouteStage::Materialized,
-            hits_emitted: 1,
-        })
-    );
-    assert_eq!(sink.len(), 1);
-    assert_eq!(
-        sink.as_slice()[0].subject,
-        DemoSubject("command.open_scene")
-    );
-}
-
-#[test]
-fn deduplicates_subjects_across_stages_when_requested() {
-    let index = test_index();
-    let leit = StagedLeitSource::new(LeitSource::new(
-        &index,
+fn demo_leit(index: &InMemoryIndex) -> LeitSource<'_, impl Fn(u32) -> Option<DemoSubject> + use<>> {
+    LeitSource::new(
+        index,
         |doc_id| match doc_id {
             1 => Some(DemoSubject("command.open_scene")),
             2 => Some(DemoSubject("command.inspect_object")),
             _ => None,
         },
         SearchScorer::bm25(),
-    ));
-    let duplicate_context = DuplicateContextSource;
-    let sources: [(&str, &dyn StagedRetrievalSource<DemoSubject>); 2] = [
-        ("leit.materialized", &leit),
-        ("context.duplicate", &duplicate_context),
+    )
+}
+
+fn policy(reconciliation_policy: ReconciliationPolicy) -> RoutePolicy {
+    RoutePolicy {
+        reconciliation_policy,
+        ..RoutePolicy::exhaustive()
+    }
+}
+
+fn route<Filter>(
+    sources: &[DemoRouteSource<'_, Filter>],
+    query: &PortolanQuery<(), Filter>,
+    policy: RoutePolicy,
+    verifier: &impl HitVerifier<DemoSubject>,
+) -> RouteOutcome<&'static str, DemoSubject> {
+    let context = RetrievalContext::default();
+    let outcome = RetrievalRouter::new().route(
+        &RouteRequest::new(query, &context).with_policy(policy),
+        sources,
+        verifier,
+    );
+    assert_report_balanced(&outcome.report);
+    outcome
+}
+
+/// Every offered candidate is accounted for exactly once, per source, per
+/// stage, and in total.
+fn assert_report_balanced(report: &RouteReport<&'static str, DemoSubject>) {
+    let balanced = |counts: &HitCounts| {
+        counts.offered == counts.admitted + counts.rejected + counts.suppressed + counts.replacing
+    };
+    assert!(report.sources.iter().all(|record| balanced(&record.counts)));
+    assert!(report.stages.iter().all(|stage| balanced(&stage.counts)));
+    assert!(balanced(&report.totals));
+}
+
+fn visited(report: &RouteReport<&'static str, DemoSubject>) -> Vec<&'static str> {
+    report
+        .sources
+        .iter()
+        .filter(|record| record.status == SourceStatus::Visited)
+        .map(|record| record.id)
+        .collect()
+}
+
+fn routed_subjects(
+    outcome: &RouteOutcome<&'static str, DemoSubject>,
+) -> Vec<(&'static str, &'static str)> {
+    outcome
+        .hits
+        .iter()
+        .map(|routed| (routed.source, routed.hit.subject.0))
+        .collect()
+}
+
+#[test]
+fn routes_materialized_sources_before_contextual_sources() {
+    let index = test_index();
+    let leit = demo_leit(&index).with_enricher(|doc_id, hit: &mut PortolanHit<DemoSubject>| {
+        hit.affordances = vec![Affordance::new(StandardAffordance::Execute)];
+        hit.push_evidence(Evidence::new(hit.score, ()).with_field(FieldId::new(1)));
+        if doc_id == 1 {
+            hit.origin = RetrievalOrigin::Derived;
+        }
+    });
+    let context = ContextSource;
+    let sources: [DemoRouteSource<'_>; 2] = [
+        RouteSource::new("leit.materialized", RouteStage::Materialized, &leit),
+        RouteSource::new("context.recent", RouteStage::Contextual, &context),
     ];
-    let query = PortolanQuery::<(), ()>::text("open");
-    let router = RetrievalRouter::new();
-    let mut sink = CandidateBuffer::<DemoSubject>::new();
 
-    let trace = router.retrieve_traced_with_policy(
-        RoutePlan::standard(),
-        RoutePolicy {
-            stop_after_stage_hits: None,
-            stop_after_total_hits: None,
-            reconciliation_policy: ReconciliationPolicy::KeepFirstBySubject,
-        },
+    let outcome = route(
         &sources,
-        &query,
-        &RetrievalContext::default(),
-        RetrievalBudget::interactive_default(),
-        &mut sink,
+        &PortolanQuery::text("open"),
+        RoutePolicy::exhaustive(),
+        &NoopHitVerifier,
     );
+    let report = &outcome.report;
 
-    assert_eq!(trace.sources_visited, 2);
-    assert_eq!(trace.stages_visited, 2);
-    assert_eq!(trace.hits_emitted, 1);
-    assert_eq!(trace.duplicates_suppressed, 1);
-    assert_eq!(trace.hits_replaced, 0);
-    assert_eq!(trace.hits_rejected, 0);
-    assert_eq!(trace.stages.len(), 2);
-    assert_eq!(trace.stages[0].hits_emitted, 1);
-    assert_eq!(trace.stages[0].duplicates_suppressed, 0);
-    assert_eq!(trace.stages[0].hits_replaced, 0);
-    assert_eq!(trace.stages[0].hits_rejected, 0);
-    assert_eq!(trace.stages[1].hits_emitted, 0);
-    assert_eq!(trace.stages[1].duplicates_suppressed, 1);
-    assert_eq!(trace.stages[1].hits_replaced, 0);
-    assert_eq!(trace.stages[1].hits_rejected, 0);
-    assert!(trace.stop_reason.is_none());
-    assert_eq!(sink.len(), 1);
+    assert_eq!(visited(report), ["leit.materialized", "context.recent"]);
+    assert_eq!(report.totals.admitted, 2);
+    assert_eq!(report.totals.rejected, 0);
+    assert!(report.stop.is_none());
+    assert_eq!(report.stages.len(), 2);
+    assert_eq!(report.stages[0].stage, RouteStage::Materialized);
+    assert_eq!(report.stages[0].sources_visited, 1);
+    assert_eq!(report.stages[0].counts.admitted, 1);
+    assert_eq!(report.stages[1].stage, RouteStage::Contextual);
+    assert_eq!(report.stages[1].sources_visited, 1);
+    assert_eq!(report.stages[1].counts.admitted, 1);
     assert_eq!(
-        sink.as_slice()[0].subject,
-        DemoSubject("command.open_scene")
+        routed_subjects(&outcome),
+        [
+            ("leit.materialized", "command.open_scene"),
+            ("context.recent", "context.recent"),
+        ]
+    );
+    let first = &outcome.hits[0];
+    assert_eq!(first.stage, RouteStage::Materialized);
+    assert_eq!(first.hit.origin, RetrievalOrigin::Derived);
+    assert_eq!(first.hit.affordances.len(), 1);
+    assert_eq!(first.hit.evidence.len(), 1);
+    assert_eq!(outcome.hits[1].stage, RouteStage::Contextual);
+    assert_eq!(outcome.hits[1].hit.origin, RetrievalOrigin::ContextCache);
+}
+
+#[test]
+fn stops_after_stage_hit_limit_before_later_stages() {
+    let index = test_index();
+    let leit = demo_leit(&index).with_enricher(|_doc_id, hit: &mut PortolanHit<DemoSubject>| {
+        hit.affordances = vec![Affordance::new(StandardAffordance::Execute)];
+    });
+    let context = ContextSource;
+    let sources: [DemoRouteSource<'_>; 2] = [
+        RouteSource::new("leit.materialized", RouteStage::Materialized, &leit),
+        RouteSource::new("context.recent", RouteStage::Contextual, &context),
+    ];
+
+    let outcome = route(
+        &sources,
+        &PortolanQuery::text("open"),
+        RoutePolicy {
+            stop_after_stage_hits: Some(1),
+            ..RoutePolicy::exhaustive()
+        },
+        &NoopHitVerifier,
+    );
+    let report = &outcome.report;
+
+    assert_eq!(visited(report), ["leit.materialized"]);
+    assert_eq!(report.sources[1].status, SourceStatus::StoppedBeforeStage);
+    assert_eq!(report.stages.len(), 1);
+    assert_eq!(report.stages[0].stage, RouteStage::Materialized);
+    assert_eq!(report.totals.admitted, 1);
+    assert_eq!(
+        report.stop,
+        Some(StopReason::StageHitLimit {
+            stage: RouteStage::Materialized,
+            admitted: 1,
+        })
     );
     assert_eq!(
-        sink.as_slice()[0].origin,
+        routed_subjects(&outcome),
+        [("leit.materialized", "command.open_scene")]
+    );
+}
+
+#[test]
+fn deduplicates_subjects_across_stages_when_requested() {
+    let index = test_index();
+    let leit = demo_leit(&index);
+    let duplicate_context = DuplicateContextSource;
+    let sources: [DemoRouteSource<'_>; 2] = [
+        RouteSource::new("leit.materialized", RouteStage::Materialized, &leit),
+        RouteSource::new(
+            "context.duplicate",
+            RouteStage::Contextual,
+            &duplicate_context,
+        ),
+    ];
+
+    let outcome = route(
+        &sources,
+        &PortolanQuery::text("open"),
+        policy(ReconciliationPolicy::KeepFirstBySubject),
+        &NoopHitVerifier,
+    );
+    let report = &outcome.report;
+
+    assert_eq!(visited(report), ["leit.materialized", "context.duplicate"]);
+    assert_eq!(report.stages.len(), 2);
+    assert_eq!(
+        report.totals,
+        HitCounts {
+            offered: 2,
+            admitted: 1,
+            rejected: 0,
+            suppressed: 1,
+            replacing: 0,
+        }
+    );
+    assert_eq!(report.stages[0].counts.admitted, 1);
+    assert_eq!(report.stages[0].counts.suppressed, 0);
+    assert_eq!(report.stages[1].counts.admitted, 0);
+    assert_eq!(report.stages[1].counts.suppressed, 1);
+    assert_eq!(report.sources[1].counts.suppressed, 1);
+    assert!(report.stop.is_none());
+    assert_eq!(
+        routed_subjects(&outcome),
+        [("leit.materialized", "command.open_scene")]
+    );
+    assert_eq!(
+        outcome.hits[0].hit.origin,
         RetrievalOrigin::MaterializedIndex
     );
 }
@@ -413,76 +357,52 @@ fn deduplicates_subjects_across_stages_when_requested() {
 #[test]
 fn later_stage_can_trigger_total_hit_stop_after_empty_earlier_stage() {
     let context = ContextSource;
-    let sources: [(&str, &dyn StagedRetrievalSource<DemoSubject>); 1] =
-        [("context.recent", &context)];
-    let query = PortolanQuery::<(), ()>::text("open");
-    let router = RetrievalRouter::new();
-    let mut sink = CandidateBuffer::<DemoSubject>::new();
+    let sources: [DemoRouteSource<'_>; 1] = [RouteSource::new(
+        "context.recent",
+        RouteStage::Contextual,
+        &context,
+    )];
 
-    let trace = router.retrieve_traced_with_policy(
-        RoutePlan::standard(),
-        RoutePolicy {
-            stop_after_stage_hits: None,
-            stop_after_total_hits: Some(1),
-            reconciliation_policy: ReconciliationPolicy::RetainAll,
-        },
+    let outcome = route(
         &sources,
-        &query,
-        &RetrievalContext::default(),
-        RetrievalBudget::interactive_default(),
-        &mut sink,
+        &PortolanQuery::text("open"),
+        RoutePolicy {
+            stop_after_total_hits: Some(1),
+            ..RoutePolicy::exhaustive()
+        },
+        &NoopHitVerifier,
     );
+    let report = &outcome.report;
 
-    assert_eq!(trace.sources_visited, 1);
-    assert_eq!(trace.stages_visited, 1);
-    assert_eq!(trace.hits_emitted, 1);
-    assert_eq!(trace.duplicates_suppressed, 0);
-    assert_eq!(trace.hits_replaced, 0);
-    assert_eq!(trace.hits_rejected, 0);
-    assert_eq!(trace.stages[0].stage, RouteStage::Contextual);
+    assert_eq!(visited(report), ["context.recent"]);
+    assert_eq!(report.stages.len(), 1);
+    assert_eq!(report.stages[0].stage, RouteStage::Contextual);
+    assert_eq!(report.totals.admitted, 1);
     assert_eq!(
-        trace.stop_reason,
-        Some(portolan_observe::StopReason::TotalHitLimitReached {
+        report.stop,
+        Some(StopReason::TotalHitLimit {
             stage: RouteStage::Contextual,
-            hits_emitted: 1,
+            admitted: 1,
         })
     );
-    assert_eq!(sink.len(), 1);
+    assert_eq!(outcome.hits.len(), 1);
 }
 
 #[test]
 fn verification_rejects_hits_before_they_pollute_duplicate_tracking() {
     let index = test_index();
-    let leit = StagedLeitSource::new(LeitSource::new(
-        &index,
-        |doc_id| match doc_id {
-            1 => Some(DemoSubject("command.open_scene")),
-            2 => Some(DemoSubject("command.inspect_object")),
-            _ => None,
-        },
-        SearchScorer::bm25(),
-    ));
+    let leit = demo_leit(&index);
     let duplicate_context = DuplicateContextSource;
-    let sources: [(&str, &dyn StagedRetrievalSource<DemoSubject>); 2] = [
-        ("leit.materialized", &leit),
-        ("context.duplicate", &duplicate_context),
+    let sources: [DemoRouteSource<'_>; 2] = [
+        RouteSource::new("leit.materialized", RouteStage::Materialized, &leit),
+        RouteSource::new(
+            "context.duplicate",
+            RouteStage::Contextual,
+            &duplicate_context,
+        ),
     ];
-    let query = PortolanQuery::<(), ()>::text("open");
-    let router = RetrievalRouter::new();
-    let mut sink = CandidateBuffer::<DemoSubject>::new();
-
-    let trace = router.retrieve_traced_verified_with_policy(
-        RoutePlan::standard(),
-        RoutePolicy {
-            stop_after_stage_hits: None,
-            stop_after_total_hits: None,
-            reconciliation_policy: ReconciliationPolicy::KeepFirstBySubject,
-        },
-        &sources,
-        &query,
-        &RetrievalContext::default(),
-        RetrievalBudget::interactive_default(),
-        &|hit: &mut PortolanHit<DemoSubject>, _context: &RetrievalContext| {
+    let reject_materialized_open_scene =
+        |hit: &mut PortolanHit<DemoSubject>, _context: &RetrievalContext| {
             if hit.subject == DemoSubject("command.open_scene")
                 && hit.origin == RetrievalOrigin::MaterializedIndex
             {
@@ -490,156 +410,137 @@ fn verification_rejects_hits_before_they_pollute_duplicate_tracking() {
             } else {
                 VerificationOutcome::Retain
             }
-        },
-        &mut sink,
-    );
+        };
 
-    assert_eq!(trace.sources_visited, 2);
-    assert_eq!(trace.hits_emitted, 1);
-    assert_eq!(trace.duplicates_suppressed, 0);
-    assert_eq!(trace.hits_replaced, 0);
-    assert_eq!(trace.hits_rejected, 1);
-    assert_eq!(trace.stages[0].hits_emitted, 0);
-    assert_eq!(trace.stages[0].hits_replaced, 0);
-    assert_eq!(trace.stages[0].hits_rejected, 1);
-    assert_eq!(trace.stages[1].hits_emitted, 1);
-    assert_eq!(trace.stages[1].hits_replaced, 0);
-    assert_eq!(trace.stages[1].hits_rejected, 0);
-    assert_eq!(sink.len(), 1);
-    assert_eq!(
-        sink.as_slice()[0].subject,
-        DemoSubject("command.open_scene")
+    let outcome = route(
+        &sources,
+        &PortolanQuery::text("open"),
+        policy(ReconciliationPolicy::KeepFirstBySubject),
+        &reject_materialized_open_scene,
     );
-    assert_eq!(sink.as_slice()[0].origin, RetrievalOrigin::ContextCache);
+    let report = &outcome.report;
+
+    assert_eq!(visited(report), ["leit.materialized", "context.duplicate"]);
+    assert_eq!(
+        report.totals,
+        HitCounts {
+            offered: 2,
+            admitted: 1,
+            rejected: 1,
+            suppressed: 0,
+            replacing: 0,
+        }
+    );
+    assert_eq!(report.sources[0].counts.rejected, 1);
+    assert_eq!(report.sources[1].counts.admitted, 1);
+    assert_eq!(
+        routed_subjects(&outcome),
+        [("context.duplicate", "command.open_scene")]
+    );
+    assert_eq!(outcome.hits[0].hit.origin, RetrievalOrigin::ContextCache);
 }
 
 #[test]
 fn suppressed_duplicates_do_not_count_toward_total_hit_stops() {
     let index = test_index();
-    let leit = StagedLeitSource::new(LeitSource::new(
-        &index,
-        |doc_id| match doc_id {
-            1 => Some(DemoSubject("command.open_scene")),
-            2 => Some(DemoSubject("command.inspect_object")),
-            _ => None,
-        },
-        SearchScorer::bm25(),
-    ));
+    let leit = demo_leit(&index);
     let duplicate_context = DuplicateContextSource;
     let unique_context = UniqueContextSource;
-    let sources: [(&str, &dyn StagedRetrievalSource<DemoSubject>); 3] = [
-        ("leit.materialized", &leit),
-        ("context.duplicate", &duplicate_context),
-        ("context.unique", &unique_context),
+    let sources: [DemoRouteSource<'_>; 3] = [
+        RouteSource::new("leit.materialized", RouteStage::Materialized, &leit),
+        RouteSource::new(
+            "context.duplicate",
+            RouteStage::Contextual,
+            &duplicate_context,
+        ),
+        RouteSource::new("context.unique", RouteStage::Contextual, &unique_context),
     ];
-    let query = PortolanQuery::<(), ()>::text("open");
-    let router = RetrievalRouter::new();
-    let mut sink = CandidateBuffer::<DemoSubject>::new();
 
-    let trace = router.retrieve_traced_with_policy(
-        RoutePlan::standard(),
-        RoutePolicy {
-            stop_after_stage_hits: None,
-            stop_after_total_hits: Some(2),
-            reconciliation_policy: ReconciliationPolicy::KeepFirstBySubject,
-        },
+    let outcome = route(
         &sources,
-        &query,
-        &RetrievalContext::default(),
-        RetrievalBudget::interactive_default(),
-        &mut sink,
+        &PortolanQuery::text("open"),
+        RoutePolicy {
+            stop_after_total_hits: Some(2),
+            ..policy(ReconciliationPolicy::KeepFirstBySubject)
+        },
+        &NoopHitVerifier,
     );
+    let report = &outcome.report;
 
-    assert_eq!(trace.sources_visited, 3);
-    assert_eq!(trace.stages_visited, 2);
-    assert_eq!(trace.hits_emitted, 2);
-    assert_eq!(trace.duplicates_suppressed, 1);
-    assert_eq!(trace.hits_replaced, 0);
-    assert_eq!(trace.hits_rejected, 0);
-    assert_eq!(trace.stages[1].hits_emitted, 1);
-    assert_eq!(trace.stages[1].duplicates_suppressed, 1);
-    assert_eq!(trace.stages[1].hits_replaced, 0);
     assert_eq!(
-        trace.stop_reason,
-        Some(portolan_observe::StopReason::TotalHitLimitReached {
+        visited(report),
+        ["leit.materialized", "context.duplicate", "context.unique"]
+    );
+    assert_eq!(report.stages.len(), 2);
+    assert_eq!(report.totals.admitted, 2);
+    assert_eq!(report.totals.suppressed, 1);
+    assert_eq!(report.stages[1].counts.admitted, 1);
+    assert_eq!(report.stages[1].counts.suppressed, 1);
+    assert_eq!(
+        report.stop,
+        Some(StopReason::TotalHitLimit {
             stage: RouteStage::Contextual,
-            hits_emitted: 2,
+            admitted: 2,
         })
     );
-    assert_eq!(sink.len(), 2);
-    assert_eq!(sink.as_slice()[1].subject, DemoSubject("context.unique"));
+    assert_eq!(
+        routed_subjects(&outcome),
+        [
+            ("leit.materialized", "command.open_scene"),
+            ("context.unique", "context.unique"),
+        ]
+    );
 }
 
 #[test]
 fn keeps_higher_scoring_subject_when_requested() {
     let index = test_index();
-    let leit = StagedLeitSource::new(LeitSource::new(
-        &index,
-        |doc_id| match doc_id {
-            1 => Some(DemoSubject("command.open_scene")),
-            2 => Some(DemoSubject("command.inspect_object")),
-            _ => None,
-        },
-        SearchScorer::bm25(),
-    ));
+    let leit = demo_leit(&index);
     let better_context = BetterContextSource;
-    let sources: [(&str, &dyn StagedRetrievalSource<DemoSubject>); 2] = [
-        ("leit.materialized", &leit),
-        ("context.better", &better_context),
+    let sources: [DemoRouteSource<'_>; 2] = [
+        RouteSource::new("leit.materialized", RouteStage::Materialized, &leit),
+        RouteSource::new("context.better", RouteStage::Contextual, &better_context),
     ];
-    let query = PortolanQuery::<(), ()>::text("open");
-    let router = RetrievalRouter::new();
-    let mut sink = CandidateBuffer::<DemoSubject>::new();
 
-    let trace = router.retrieve_traced_with_policy(
-        RoutePlan::standard(),
-        RoutePolicy {
-            stop_after_stage_hits: None,
-            stop_after_total_hits: None,
-            reconciliation_policy: ReconciliationPolicy::KeepBestByScore,
-        },
+    let outcome = route(
         &sources,
-        &query,
-        &RetrievalContext::default(),
-        RetrievalBudget::interactive_default(),
-        &mut sink,
+        &PortolanQuery::text("open"),
+        policy(ReconciliationPolicy::KeepBestByScore),
+        &NoopHitVerifier,
     );
+    let report = &outcome.report;
 
-    assert_eq!(trace.sources_visited, 2);
-    assert_eq!(trace.stages_visited, 2);
-    assert_eq!(trace.hits_emitted, 1);
-    assert_eq!(trace.duplicates_suppressed, 0);
-    assert_eq!(trace.hits_replaced, 1);
-    assert_eq!(trace.hits_rejected, 0);
-    assert_eq!(trace.stages[0].hits_emitted, 1);
-    assert_eq!(trace.stages[0].hits_replaced, 0);
-    assert_eq!(trace.stages[1].hits_emitted, 0);
-    assert_eq!(trace.stages[1].hits_replaced, 1);
-    assert_eq!(sink.len(), 1);
+    assert_eq!(visited(report), ["leit.materialized", "context.better"]);
     assert_eq!(
-        sink.as_slice()[0].subject,
-        DemoSubject("command.open_scene")
+        report.totals,
+        HitCounts {
+            offered: 2,
+            admitted: 1,
+            rejected: 0,
+            suppressed: 0,
+            replacing: 1,
+        }
     );
-    assert_eq!(sink.as_slice()[0].origin, RetrievalOrigin::ContextCache);
-    assert_eq!(sink.as_slice()[0].score, Score::new(1.80));
+    assert_eq!(report.stages[0].counts.admitted, 1);
+    assert_eq!(report.stages[1].counts.replacing, 1);
+    assert_eq!(
+        routed_subjects(&outcome),
+        [("context.better", "command.open_scene")]
+    );
+    assert_eq!(outcome.hits[0].stage, RouteStage::Contextual);
+    assert_eq!(outcome.hits[0].hit.origin, RetrievalOrigin::ContextCache);
+    assert_eq!(outcome.hits[0].hit.score, Score::new(1.80));
 }
 
 #[test]
 fn leit_source_applies_structured_query_filters_via_external_slots() {
     let index = test_index();
-    let leit = StagedLeitSource::new(
-        LeitSource::new(
-            &index,
-            |doc_id| match doc_id {
-                1 => Some(DemoSubject("command.open_scene")),
-                2 => Some(DemoSubject("command.inspect_object")),
-                _ => None,
-            },
-            SearchScorer::bm25(),
-        )
-        .with_filter_lowerer(StructuredFilterLowerer::new(DemoDocMatcher)),
-    );
-    let sources: [(&str, FilteredDemoSourceRef<'_>); 1] = [("leit.materialized", &leit)];
+    let leit = demo_leit(&index).with_filter_lowerer(StructuredFilterLowerer::new(DemoDocMatcher));
+    let sources: [DemoRouteSource<'_, DemoFilter>; 1] = [RouteSource::new(
+        "leit.materialized",
+        RouteStage::Materialized,
+        &leit,
+    )];
     let query = PortolanQuery::<(), DemoFilter>::structured(
         FilterExpr::from_predicate(FilterPredicate::Eq {
             field: DemoFilterField::DocId,
@@ -647,45 +548,31 @@ fn leit_source_applies_structured_query_filters_via_external_slots() {
         }),
         "inspect",
     );
-    let router = RetrievalRouter::new();
-    let mut sink = CandidateBuffer::<DemoSubject>::new();
 
-    let trace = router.retrieve_traced(
-        RoutePlan::standard(),
+    let outcome = route(
         &sources,
         &query,
-        &RetrievalContext::default(),
-        RetrievalBudget::interactive_default(),
-        &mut sink,
+        RoutePolicy::exhaustive(),
+        &NoopHitVerifier,
     );
 
-    assert_eq!(trace.sources_visited, 1);
-    assert_eq!(trace.stages_visited, 1);
-    assert_eq!(trace.hits_emitted, 1);
-    assert_eq!(trace.hits_rejected, 0);
-    assert_eq!(sink.len(), 1);
+    assert_eq!(visited(&outcome.report), ["leit.materialized"]);
+    assert_eq!(outcome.report.totals.admitted, 1);
     assert_eq!(
-        sink.as_slice()[0].subject,
-        DemoSubject("command.inspect_object")
+        routed_subjects(&outcome),
+        [("leit.materialized", "command.inspect_object")]
     );
 }
 
 #[test]
 fn unsupported_structured_filter_shape_declines_leit_source() {
     let index = test_index();
-    let leit = StagedLeitSource::new(
-        LeitSource::new(
-            &index,
-            |doc_id| match doc_id {
-                1 => Some(DemoSubject("command.open_scene")),
-                2 => Some(DemoSubject("command.inspect_object")),
-                _ => None,
-            },
-            SearchScorer::bm25(),
-        )
-        .with_filter_lowerer(StructuredFilterLowerer::new(DemoDocMatcher)),
-    );
-    let sources: [(&str, FilteredDemoSourceRef<'_>); 1] = [("leit.materialized", &leit)];
+    let leit = demo_leit(&index).with_filter_lowerer(StructuredFilterLowerer::new(DemoDocMatcher));
+    let sources: [DemoRouteSource<'_, DemoFilter>; 1] = [RouteSource::new(
+        "leit.materialized",
+        RouteStage::Materialized,
+        &leit,
+    )];
     let mut arena = portolan_filter::FilterArena::new();
     let left = arena.predicate(FilterPredicate::Eq {
         field: DemoFilterField::DocId,
@@ -700,19 +587,15 @@ fn unsupported_structured_filter_shape_declines_leit_source() {
         FilterExpr::try_from_parts(arena, root).expect("filter should validate"),
         "inspect",
     );
-    let router = RetrievalRouter::new();
-    let mut sink = CandidateBuffer::<DemoSubject>::new();
 
-    let trace = router.retrieve_traced(
-        RoutePlan::standard(),
+    let outcome = route(
         &sources,
         &query,
-        &RetrievalContext::default(),
-        RetrievalBudget::interactive_default(),
-        &mut sink,
+        RoutePolicy::exhaustive(),
+        &NoopHitVerifier,
     );
 
-    assert_eq!(trace.sources_visited, 1);
-    assert_eq!(trace.hits_emitted, 0);
-    assert!(sink.is_empty());
+    assert_eq!(visited(&outcome.report), ["leit.materialized"]);
+    assert_eq!(outcome.report.totals.offered, 0);
+    assert!(outcome.hits.is_empty());
 }

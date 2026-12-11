@@ -18,7 +18,6 @@ env:
     -p portolan_ingest
     -p portolan_leit
     -p portolan_live
-    -p portolan_observe
     -p portolan_query
     -p portolan_route
     -p portolan_source

@@ -3,16 +3,62 @@
 
 //! Staged multi-source routing for Portolan retrieval.
 //!
-//! The first routing slice stays deliberately small:
-//! - sources declare a stage
-//! - a route plan picks stage order
-//! - the router executes sources stage by stage into a caller sink
-//! - optional stop, reconciliation, and verification policies keep the work
-//!   budgeted and explicit
+//! One routed pass runs several retrieval sources stage by stage under one
+//! query, context, and budget, then returns the retained hits together with a
+//! report that explains the pass:
+//! - the host registers each source as a [`RouteSource`] with an id and a
+//!   [`RouteStage`]
+//! - a [`RouteRequest`] carries the query, context, budget, [`RoutePlan`],
+//!   [`RoutePolicy`], and how much detail to record
+//! - [`RetrievalRouter::route`] runs the pass, verifying each candidate with a
+//!   [`HitVerifier`] and reconciling repeated subjects
+//! - the [`RouteOutcome`] holds the retained [`RoutedHit`] values, each tagged
+//!   with the source that produced it, and a [`RouteReport`] with one record
+//!   per source, per-stage counts, source diagnostics, and any early stop
 //!
-//! Most callers enter this crate through [`RetrievalRouter`]. They build a
-//! [`RoutePlan`], choose a [`RoutePolicy`], optionally provide a
-//! [`HitVerifier`], and route one or more [`StagedRetrievalSource`] values.
+//! ```
+//! use portolan_core::{PortolanHit, RetrievalBudget, RetrievalContext, RetrievalOrigin, Score};
+//! use portolan_query::PortolanQuery;
+//! use portolan_route::{
+//!     NoopHitVerifier, RetrievalRouter, RouteRequest, RouteSource, RouteStage, SourceStatus,
+//! };
+//! use portolan_source::{CandidateSink, RetrievalSource};
+//!
+//! #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+//! struct Command(&'static str);
+//!
+//! struct Commands;
+//!
+//! impl RetrievalSource<Command> for Commands {
+//!     fn retrieve_into(
+//!         &self,
+//!         _query: &PortolanQuery,
+//!         _context: &RetrievalContext,
+//!         _budget: RetrievalBudget,
+//!         out: &mut dyn CandidateSink<Command>,
+//!     ) {
+//!         out.push(PortolanHit::new(
+//!             Command("open_camera_panel"),
+//!             Score::new(1.4),
+//!             RetrievalOrigin::MaterializedIndex,
+//!         ));
+//!     }
+//! }
+//!
+//! let query = PortolanQuery::text("camera");
+//! let context = RetrievalContext::default();
+//! let sources = [RouteSource::new("commands", RouteStage::Materialized, &Commands)];
+//!
+//! let outcome = RetrievalRouter::new().route(
+//!     &RouteRequest::new(&query, &context),
+//!     &sources,
+//!     &NoopHitVerifier,
+//! );
+//!
+//! assert_eq!(outcome.hits[0].source, "commands");
+//! assert_eq!(outcome.report.sources[0].status, SourceStatus::Visited);
+//! assert_eq!(outcome.report.totals.admitted, 1);
+//! ```
 
 #![no_std]
 
@@ -22,17 +68,18 @@ extern crate alloc;
 extern crate std;
 
 use alloc::vec::Vec;
+use core::fmt;
 
-use portolan_core::{PortolanHit, RetrievalBudget, RetrievalContext, Score, SubjectRef};
-use portolan_observe::{RetrievalTrace, StopReason};
+use portolan_core::{
+    PortolanHit, RetrievalBudget, RetrievalContext, StandardAffordance, SubjectRef,
+};
 use portolan_query::PortolanQuery;
-use portolan_source::{CandidateSink, RetrievalSource};
+use portolan_source::{CandidateSink, RetrievalSource, SourceDiagnostic};
 
 /// Retrieval stage used for route planning.
 ///
-/// [`StagedRetrievalSource`] implementations return one of these values from
-/// [`StagedRetrievalSource::stage`], and [`RoutePlan`] determines the order in
-/// which the router visits them.
+/// Each [`RouteSource`] names the stage it runs in, and [`RoutePlan`]
+/// determines the order in which the router visits stages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RouteStage {
     /// Materialized indexed retrieval.
@@ -43,29 +90,7 @@ pub enum RouteStage {
     Virtual,
 }
 
-/// Statistics collected during staged routing.
-///
-/// Callers usually obtain this struct as the return value from a
-/// [`RetrievalRouter`] method that does not capture a full [`RetrievalTrace`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RouteStats {
-    /// Number of sources invoked.
-    pub sources_visited: u32,
-    /// Number of stages entered.
-    pub stages_visited: u32,
-    /// Number of retained hits emitted to the caller sink.
-    pub hits_emitted: u32,
-    /// Number of same-subject hits suppressed before reaching the caller sink.
-    pub duplicates_suppressed: u32,
-    /// Number of retained hits replaced during same-subject reconciliation.
-    pub hits_replaced: u32,
-    /// Number of hits rejected by verification before reaching the caller sink.
-    pub hits_rejected: u32,
-    /// Reason retrieval stopped early, when applicable.
-    pub stop_reason: Option<StopReason<RouteStage>>,
-}
-
-/// Outcome of verifying one routed hit before it reaches the caller sink.
+/// Outcome of verifying one routed hit before it reaches the routed outcome.
 ///
 /// [`HitVerifier`] implementations return one of these values to tell the
 /// router whether a candidate should continue through reconciliation and final
@@ -74,18 +99,16 @@ pub struct RouteStats {
 pub enum VerificationOutcome {
     /// Retain the hit and continue routing.
     Retain,
-    /// Reject the hit and keep it out of the caller sink.
+    /// Reject the hit and keep it out of the routed outcome.
     Reject,
 }
 
 /// Host-owned verifier for finalizing routed hits against canonical state.
 ///
-/// Callers usually pass one verifier into
-/// [`RetrievalRouter::retrieve_verified_into`] or one of the other verified
-/// router methods when hits must be checked against live host truth before they
-/// become final output.
-pub trait HitVerifier<S: SubjectRef, Context = (), A = portolan_core::StandardAffordance, E = ()> {
-    /// Verify one hit before it reaches the caller sink.
+/// Callers pass one verifier into [`RetrievalRouter::route`] when hits must be
+/// checked against live host truth before they become final output.
+pub trait HitVerifier<S: SubjectRef, Context = (), A = StandardAffordance, E = ()> {
+    /// Verify one hit before it reaches the routed outcome.
     fn verify_hit(
         &self,
         hit: &mut PortolanHit<S, A, E>,
@@ -97,7 +120,7 @@ pub trait HitVerifier<S: SubjectRef, Context = (), A = portolan_core::StandardAf
 ///
 /// Most callers use this for [`HitVerifierExt::and`] when a retrieval surface
 /// needs several small verification checks rather than one large verifier type.
-pub trait HitVerifierExt<S: SubjectRef, Context = (), A = portolan_core::StandardAffordance, E = ()>:
+pub trait HitVerifierExt<S: SubjectRef, Context = (), A = StandardAffordance, E = ()>:
     HitVerifier<S, Context, A, E> + Sized
 {
     /// Require both verifiers to retain a hit in sequence.
@@ -237,8 +260,8 @@ where
 
 /// Verifier that retains every hit unchanged.
 ///
-/// Router methods use this implicitly when callers choose APIs without an
-/// explicit verifier parameter.
+/// Pass this to [`RetrievalRouter::route`] when a retrieval surface needs no
+/// host-truth check.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoopHitVerifier;
 
@@ -301,8 +324,8 @@ pub enum ReconciliationPolicy {
 
 /// Explicit policy controlling when routing may stop before exhausting the plan.
 ///
-/// Callers pass one policy into the `*_with_policy` router methods to control
-/// both early stopping and same-subject reconciliation.
+/// A [`RouteRequest`] carries one policy, which controls both early stopping
+/// and same-subject reconciliation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RoutePolicy {
     /// Stop after any stage emits at least this many retained hits.
@@ -316,8 +339,7 @@ pub struct RoutePolicy {
 impl RoutePolicy {
     /// Policy that always exhausts the route plan.
     ///
-    /// This is the default behavior when callers use router methods without an
-    /// explicit [`RoutePolicy`].
+    /// This is the policy [`RouteRequest::new`] starts from.
     pub const fn exhaustive() -> Self {
         Self {
             stop_after_stage_hits: None,
@@ -327,57 +349,24 @@ impl RoutePolicy {
     }
 }
 
-/// Object-safe retrieval source with an explicit route stage.
-///
-/// Hosts usually implement this trait instead of plain
-/// [`RetrievalSource`] when a source will participate in multi-source routed
-/// retrieval.
-pub trait StagedRetrievalSource<
-    S: SubjectRef,
-    Scope = (),
-    Filter = (),
-    Context = (),
-    A = portolan_core::StandardAffordance,
-    E = (),
->: RetrievalSource<S, Scope, Filter, Context, A, E>
-{
-    /// Stage in which this source should run.
-    fn stage(&self) -> RouteStage;
-}
-
-type SourceRef<'a, S, Scope, Filter, Context, A, E> =
-    &'a dyn StagedRetrievalSource<S, Scope, Filter, Context, A, E>;
-
-type LabeledSource<'a, S, Scope, Filter, Context, A, E> =
-    (&'a str, SourceRef<'a, S, Scope, Filter, Context, A, E>);
-
-type SourceList<'a, S, Scope, Filter, Context, A, E> =
-    &'a [SourceRef<'a, S, Scope, Filter, Context, A, E>];
-
-type LabeledSourceList<'a, S, Scope, Filter, Context, A, E> =
-    &'a [LabeledSource<'a, S, Scope, Filter, Context, A, E>];
-
-type TraceState<'a, S, Scope, Filter, Context, A, E> = (
-    &'a mut RetrievalTrace<RouteStage>,
-    LabeledSourceList<'a, S, Scope, Filter, Context, A, E>,
-);
-
-type MaybeTraceState<'a, S, Scope, Filter, Context, A, E> =
-    Option<TraceState<'a, S, Scope, Filter, Context, A, E>>;
-
 /// Stage order for one retrieval pass.
 ///
-/// Callers usually construct this with [`RoutePlan::standard`] and then pass it
-/// into a [`RetrievalRouter`] method.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A plan lists each stage at most once. Sources whose stage the plan leaves
+/// out do not run, and the report marks them [`SourceStatus::StageNotInPlan`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RoutePlan {
+    // Slots past `len` are always `RouteStage::Materialized`, so derived
+    // equality and hashing only see the stages in use.
     stages: [RouteStage; 3],
+    len: u8,
 }
 
 impl RoutePlan {
     /// Plan that prefers cheap materialized retrieval before more expensive work.
     ///
-    /// This is the usual starting point for interactive retrieval surfaces.
+    /// This runs [`RouteStage::Materialized`], then [`RouteStage::Contextual`],
+    /// then [`RouteStage::Virtual`], and is the usual starting point for
+    /// interactive retrieval surfaces.
     pub const fn standard() -> Self {
         Self {
             stages: [
@@ -385,12 +374,50 @@ impl RoutePlan {
                 RouteStage::Contextual,
                 RouteStage::Virtual,
             ],
+            len: 3,
         }
     }
 
-    /// Access the stage order.
-    pub const fn stages(&self) -> &[RouteStage; 3] {
-        &self.stages
+    /// Plan that runs the given stages in the given order.
+    ///
+    /// ```
+    /// use portolan_route::{InvalidRoutePlan, RoutePlan, RouteStage};
+    ///
+    /// let plan = RoutePlan::from_stages(&[RouteStage::Contextual, RouteStage::Materialized])
+    ///     .expect("distinct stages form a plan");
+    /// assert_eq!(plan.stages(), &[RouteStage::Contextual, RouteStage::Materialized]);
+    ///
+    /// assert_eq!(RoutePlan::from_stages(&[]), Err(InvalidRoutePlan::Empty));
+    /// ```
+    pub fn from_stages(stages: &[RouteStage]) -> Result<Self, InvalidRoutePlan> {
+        if stages.is_empty() {
+            return Err(InvalidRoutePlan::Empty);
+        }
+
+        let mut plan = Self {
+            stages: [RouteStage::Materialized; 3],
+            len: 0,
+        };
+        for &stage in stages {
+            if plan.stages().contains(&stage) {
+                return Err(InvalidRoutePlan::RepeatedStage(stage));
+            }
+            // A plan holds at most one of each of the three stages, so a
+            // fourth distinct stage cannot occur.
+            plan.stages[usize::from(plan.len)] = stage;
+            plan.len += 1;
+        }
+        Ok(plan)
+    }
+
+    /// Stages in the order this plan runs them.
+    pub fn stages(&self) -> &[RouteStage] {
+        &self.stages[..usize::from(self.len)]
+    }
+
+    /// Whether this plan runs `stage`.
+    pub fn includes(&self, stage: RouteStage) -> bool {
+        self.stages().contains(&stage)
     }
 }
 
@@ -400,14 +427,381 @@ impl Default for RoutePlan {
     }
 }
 
+impl fmt::Debug for RoutePlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("RoutePlan").field(&self.stages()).finish()
+    }
+}
+
+/// Reason [`RoutePlan::from_stages`] rejected a stage list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InvalidRoutePlan {
+    /// The stage list was empty.
+    Empty,
+    /// The stage list named this stage more than once.
+    RepeatedStage(RouteStage),
+}
+
+impl fmt::Display for InvalidRoutePlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("route plan has no stages"),
+            Self::RepeatedStage(stage) => write!(f, "route plan repeats stage {stage:?}"),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for InvalidRoutePlan {}
+
+/// One retrieval source in a routed pass, with the host's routing decision
+/// about it.
+///
+/// `id` is the host's own label for the source. The router copies it onto
+/// every [`RoutedHit`] the source produces and onto the source's
+/// [`SourceRecord`].
+pub struct RouteSource<
+    'a,
+    SourceId,
+    S: SubjectRef,
+    Scope = (),
+    Filter = (),
+    Context = (),
+    A = StandardAffordance,
+    E = (),
+> {
+    /// Host-defined source identifier.
+    pub id: SourceId,
+    /// Stage in which this source runs.
+    pub stage: RouteStage,
+    /// Source to run.
+    pub source: &'a dyn RetrievalSource<S, Scope, Filter, Context, A, E>,
+}
+
+impl<'a, SourceId, S: SubjectRef, Scope, Filter, Context, A, E>
+    RouteSource<'a, SourceId, S, Scope, Filter, Context, A, E>
+{
+    /// Register one source under an id and a stage.
+    pub const fn new(
+        id: SourceId,
+        stage: RouteStage,
+        source: &'a dyn RetrievalSource<S, Scope, Filter, Context, A, E>,
+    ) -> Self {
+        Self { id, stage, source }
+    }
+}
+
+impl<SourceId: Clone, S: SubjectRef, Scope, Filter, Context, A, E> Clone
+    for RouteSource<'_, SourceId, S, Scope, Filter, Context, A, E>
+{
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            stage: self.stage,
+            source: self.source,
+        }
+    }
+}
+
+impl<SourceId: fmt::Debug, S: SubjectRef, Scope, Filter, Context, A, E> fmt::Debug
+    for RouteSource<'_, SourceId, S, Scope, Filter, Context, A, E>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RouteSource")
+            .field("id", &self.id)
+            .field("stage", &self.stage)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Position of a source in the slice passed to [`RetrievalRouter::route`].
+///
+/// This is the stable handle that joins [`RoutedHit`], [`HitDecision`], and
+/// [`RouteReport::sources`]: `report.sources[index.get()]` describes the
+/// source at that position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SourceIndex(usize);
+
+impl SourceIndex {
+    /// Create a source index from a slice position.
+    pub const fn new(index: usize) -> Self {
+        Self(index)
+    }
+
+    /// Slice position of the source.
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
+/// How much per-hit detail a [`RouteReport`] records.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RouteExplain {
+    /// Record per-source and per-stage records only.
+    #[default]
+    Summary,
+    /// Also record one [`HitDecision`] for every candidate that was not
+    /// admitted under a new subject.
+    ///
+    /// This clones the subject of each such candidate.
+    Decisions,
+}
+
+/// Inputs for one routed retrieval pass.
+///
+/// [`Self::new`] starts from [`RetrievalBudget::interactive_default`],
+/// [`RoutePlan::standard`], [`RoutePolicy::exhaustive`], and
+/// [`RouteExplain::Summary`]; the `with_*` methods replace one input each.
+#[derive(Debug)]
+pub struct RouteRequest<'a, Scope = (), Filter = (), Context = ()> {
+    /// Query to route.
+    pub query: &'a PortolanQuery<Scope, Filter>,
+    /// Host context passed to every source and to the verifier.
+    pub context: &'a RetrievalContext<Context>,
+    /// Budget passed to every source.
+    pub budget: RetrievalBudget,
+    /// Stage order.
+    pub plan: RoutePlan,
+    /// Early-stop and reconciliation policy.
+    pub policy: RoutePolicy,
+    /// How much per-hit detail to record.
+    pub explain: RouteExplain,
+}
+
+impl<'a, Scope, Filter, Context> RouteRequest<'a, Scope, Filter, Context> {
+    /// Create a request with default budget, plan, policy, and detail.
+    pub const fn new(
+        query: &'a PortolanQuery<Scope, Filter>,
+        context: &'a RetrievalContext<Context>,
+    ) -> Self {
+        Self {
+            query,
+            context,
+            budget: RetrievalBudget::interactive_default(),
+            plan: RoutePlan::standard(),
+            policy: RoutePolicy::exhaustive(),
+            explain: RouteExplain::Summary,
+        }
+    }
+
+    /// Replace the budget.
+    #[must_use]
+    pub const fn with_budget(mut self, budget: RetrievalBudget) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// Replace the stage plan.
+    #[must_use]
+    pub const fn with_plan(mut self, plan: RoutePlan) -> Self {
+        self.plan = plan;
+        self
+    }
+
+    /// Replace the early-stop and reconciliation policy.
+    #[must_use]
+    pub const fn with_policy(mut self, policy: RoutePolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Replace how much per-hit detail the report records.
+    #[must_use]
+    pub const fn with_explain(mut self, explain: RouteExplain) -> Self {
+        self.explain = explain;
+        self
+    }
+}
+
+impl<Scope, Filter, Context> Clone for RouteRequest<'_, Scope, Filter, Context> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Scope, Filter, Context> Copy for RouteRequest<'_, Scope, Filter, Context> {}
+
+/// One retained hit together with the source that produced it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoutedHit<SourceId, S: SubjectRef, A = StandardAffordance, E = ()> {
+    /// Id of the source that produced the hit.
+    pub source: SourceId,
+    /// Position of that source in the routed source slice.
+    pub source_index: SourceIndex,
+    /// Stage in which the source ran.
+    pub stage: RouteStage,
+    /// The hit as the source produced it, after verification.
+    pub hit: PortolanHit<S, A, E>,
+}
+
+/// What happened to the candidates offered during part of a routed pass.
+///
+/// Every offered candidate is counted exactly once in one of the other
+/// fields, so `offered == admitted + rejected + suppressed + replacing`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct HitCounts {
+    /// Candidates the source pushed.
+    pub offered: u32,
+    /// Candidates retained under a subject that was not retained before.
+    pub admitted: u32,
+    /// Candidates the verifier rejected.
+    pub rejected: u32,
+    /// Candidates dropped because their subject was already retained.
+    pub suppressed: u32,
+    /// Candidates that replaced an earlier retained hit for the same subject.
+    pub replacing: u32,
+}
+
+impl HitCounts {
+    fn accumulate(&mut self, other: Self) {
+        add(&mut self.offered, other.offered);
+        add(&mut self.admitted, other.admitted);
+        add(&mut self.rejected, other.rejected);
+        add(&mut self.suppressed, other.suppressed);
+        add(&mut self.replacing, other.replacing);
+    }
+}
+
+fn add(counter: &mut u32, amount: u32) {
+    *counter = counter
+        .checked_add(amount)
+        .expect("route hit counter overflow");
+}
+
+/// Whether and why one source ran during a routed pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SourceStatus {
+    /// The source ran.
+    Visited,
+    /// The plan does not include the source's stage, so the source did not run.
+    StageNotInPlan,
+    /// A stop policy ended routing before the source's stage ran.
+    StoppedBeforeStage,
+}
+
+/// Report for one source passed to [`RetrievalRouter::route`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceRecord<SourceId> {
+    /// Host-defined source identifier.
+    pub id: SourceId,
+    /// Stage the source was registered in.
+    pub stage: RouteStage,
+    /// Whether and why the source ran.
+    pub status: SourceStatus,
+    /// What happened to the candidates the source offered.
+    pub counts: HitCounts,
+    /// Diagnostics the source reported, in the order it reported them.
+    pub diagnostics: Vec<SourceDiagnostic>,
+}
+
+/// Report for one stage the router entered.
+///
+/// A stage is entered when at least one source registered in it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StageRecord {
+    /// Stage that ran.
+    pub stage: RouteStage,
+    /// Number of sources that ran in this stage.
+    pub sources_visited: u32,
+    /// What happened to the candidates offered during this stage.
+    pub counts: HitCounts,
+}
+
+/// Reason routing stopped before exhausting the plan.
+///
+/// Stop policies are checked after each entered stage and count admitted
+/// hits only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StopReason {
+    /// A stage admitted at least [`RoutePolicy::stop_after_stage_hits`] hits.
+    StageHitLimit {
+        /// Stage that reached the limit.
+        stage: RouteStage,
+        /// Hits that stage admitted.
+        admitted: u32,
+    },
+    /// The pass admitted at least [`RoutePolicy::stop_after_total_hits`] hits.
+    TotalHitLimit {
+        /// Stage after which the limit was reached.
+        stage: RouteStage,
+        /// Hits admitted so far.
+        admitted: u32,
+    },
+}
+
+/// What happened to one candidate that was not admitted under a new subject.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DecisionKind {
+    /// The verifier rejected the candidate.
+    Rejected,
+    /// The candidate's subject was already retained from the source `kept`.
+    Suppressed {
+        /// Source whose hit was kept.
+        kept: SourceIndex,
+    },
+    /// The candidate replaced the hit previously retained from the source
+    /// `displaced`.
+    Replacing {
+        /// Source whose hit was replaced.
+        displaced: SourceIndex,
+    },
+}
+
+/// One recorded routing decision, present when the request asked for
+/// [`RouteExplain::Decisions`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HitDecision<S> {
+    /// Source that offered the candidate.
+    pub source: SourceIndex,
+    /// Subject of the candidate.
+    pub subject: S,
+    /// What happened to the candidate.
+    pub kind: DecisionKind,
+}
+
+/// Structured explanation of one routed pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteReport<SourceId, S> {
+    /// Stage plan the pass used.
+    pub plan: RoutePlan,
+    /// Policy the pass used.
+    pub policy: RoutePolicy,
+    /// Budget passed to every source.
+    pub budget: RetrievalBudget,
+    /// One record per source passed in, in the caller's order:
+    /// `sources[i]` describes the source at position `i`.
+    pub sources: Vec<SourceRecord<SourceId>>,
+    /// One record per entered stage, in execution order.
+    pub stages: Vec<StageRecord>,
+    /// What happened to every candidate offered during the pass.
+    pub totals: HitCounts,
+    /// Why routing stopped before exhausting the plan, if it did.
+    pub stop: Option<StopReason>,
+    /// Per-candidate decisions, in the order they were made.
+    ///
+    /// Empty unless the request asked for [`RouteExplain::Decisions`].
+    pub decisions: Vec<HitDecision<S>>,
+}
+
+/// Retained hits and the report for one routed pass.
+///
+/// `hits` are in admission order: plan stage order, then source order within
+/// a stage, then the order each source pushed them. Under
+/// [`ReconciliationPolicy::KeepBestByScore`] a replacing hit takes the slot of
+/// the hit it replaced. Hits are not ranked, and scores from different sources
+/// are not normalized, so they are not comparable across sources.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteOutcome<SourceId, S: SubjectRef, A = StandardAffordance, E = ()> {
+    /// Retained hits in admission order.
+    pub hits: Vec<RoutedHit<SourceId, S, A, E>>,
+    /// Explanation of the pass.
+    pub report: RouteReport<SourceId, S>,
+}
+
 /// Router that executes staged retrieval sources in order.
 ///
-/// This is the main entry point for multi-source Portolan retrieval. Callers
-/// usually provide a [`RoutePlan`], one or more [`StagedRetrievalSource`]
-/// values, a [`PortolanQuery`], a [`RetrievalContext`], and a
-/// [`RetrievalBudget`], then collect final hits in a
-/// [`portolan_source::CandidateSink`] such as
-/// [`portolan_source::CandidateBuffer`].
+/// [`Self::route`] is the single entry point for multi-source routed
+/// retrieval.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RetrievalRouter;
 
@@ -417,492 +811,268 @@ impl RetrievalRouter {
         Self
     }
 
-    /// Execute all matching sources in route-plan order.
-    pub fn retrieve_into<S: SubjectRef, Scope, Filter, Context, A, E>(
+    /// Run one routed retrieval pass.
+    ///
+    /// For each stage in `request.plan`, every source registered in that
+    /// stage runs in slice order. Each candidate it pushes is verified with
+    /// `verifier`, then reconciled under `request.policy`. After each entered
+    /// stage the stop policy is checked.
+    ///
+    /// Pass [`NoopHitVerifier`] when no host-truth check is needed.
+    pub fn route<SourceId, S, Scope, Filter, Context, A, E, Verifier>(
         &self,
-        plan: RoutePlan,
-        sources: SourceList<'_, S, Scope, Filter, Context, A, E>,
-        query: &PortolanQuery<Scope, Filter>,
-        context: &RetrievalContext<Context>,
-        budget: RetrievalBudget,
-        out: &mut dyn CandidateSink<S, A, E>,
-    ) -> RouteStats {
-        self.retrieve_verified_with_policy(
-            plan,
-            RoutePolicy::exhaustive(),
-            sources,
-            query,
-            context,
-            budget,
-            &NoopHitVerifier,
-            out,
-        )
-    }
-
-    /// Execute all matching sources in route-plan order with an explicit stop policy.
-    pub fn retrieve_with_policy<S: SubjectRef, Scope, Filter, Context, A, E>(
-        &self,
-        plan: RoutePlan,
-        policy: RoutePolicy,
-        sources: SourceList<'_, S, Scope, Filter, Context, A, E>,
-        query: &PortolanQuery<Scope, Filter>,
-        context: &RetrievalContext<Context>,
-        budget: RetrievalBudget,
-        out: &mut dyn CandidateSink<S, A, E>,
-    ) -> RouteStats {
-        self.retrieve_verified_with_policy(
-            plan,
-            policy,
-            sources,
-            query,
-            context,
-            budget,
-            &NoopHitVerifier,
-            out,
-        )
-    }
-
-    /// Execute all matching sources in route-plan order and verify hits before emitting them.
-    pub fn retrieve_verified_into<S: SubjectRef, Scope, Filter, Context, A, E, Verifier>(
-        &self,
-        plan: RoutePlan,
-        sources: SourceList<'_, S, Scope, Filter, Context, A, E>,
-        query: &PortolanQuery<Scope, Filter>,
-        context: &RetrievalContext<Context>,
-        budget: RetrievalBudget,
+        request: &RouteRequest<'_, Scope, Filter, Context>,
+        sources: &[RouteSource<'_, SourceId, S, Scope, Filter, Context, A, E>],
         verifier: &Verifier,
-        out: &mut dyn CandidateSink<S, A, E>,
-    ) -> RouteStats
+    ) -> RouteOutcome<SourceId, S, A, E>
     where
-        Verifier: HitVerifier<S, Context, A, E>,
-    {
-        self.retrieve_verified_with_policy(
-            plan,
-            RoutePolicy::exhaustive(),
-            sources,
-            query,
-            context,
-            budget,
-            verifier,
-            out,
-        )
-    }
-
-    /// Execute all matching sources in route-plan order with an explicit stop policy and verifier.
-    pub fn retrieve_verified_with_policy<S: SubjectRef, Scope, Filter, Context, A, E, Verifier>(
-        &self,
-        plan: RoutePlan,
-        policy: RoutePolicy,
-        sources: SourceList<'_, S, Scope, Filter, Context, A, E>,
-        query: &PortolanQuery<Scope, Filter>,
-        context: &RetrievalContext<Context>,
-        budget: RetrievalBudget,
-        verifier: &Verifier,
-        out: &mut dyn CandidateSink<S, A, E>,
-    ) -> RouteStats
-    where
-        Verifier: HitVerifier<S, Context, A, E>,
-    {
-        Self::route(
-            plan, policy, sources, query, context, budget, verifier, out, None,
-        )
-    }
-
-    /// Execute labeled sources and capture a retrieval trace.
-    pub fn retrieve_traced<S: SubjectRef, Scope, Filter, Context, A, E>(
-        &self,
-        plan: RoutePlan,
-        sources: LabeledSourceList<'_, S, Scope, Filter, Context, A, E>,
-        query: &PortolanQuery<Scope, Filter>,
-        context: &RetrievalContext<Context>,
-        budget: RetrievalBudget,
-        out: &mut dyn CandidateSink<S, A, E>,
-    ) -> RetrievalTrace<RouteStage> {
-        self.retrieve_traced_verified_with_policy(
-            plan,
-            RoutePolicy::exhaustive(),
-            sources,
-            query,
-            context,
-            budget,
-            &NoopHitVerifier,
-            out,
-        )
-    }
-
-    /// Execute labeled sources with an explicit stop policy and capture a retrieval trace.
-    pub fn retrieve_traced_with_policy<S: SubjectRef, Scope, Filter, Context, A, E>(
-        &self,
-        plan: RoutePlan,
-        policy: RoutePolicy,
-        sources: LabeledSourceList<'_, S, Scope, Filter, Context, A, E>,
-        query: &PortolanQuery<Scope, Filter>,
-        context: &RetrievalContext<Context>,
-        budget: RetrievalBudget,
-        out: &mut dyn CandidateSink<S, A, E>,
-    ) -> RetrievalTrace<RouteStage> {
-        self.retrieve_traced_verified_with_policy(
-            plan,
-            policy,
-            sources,
-            query,
-            context,
-            budget,
-            &NoopHitVerifier,
-            out,
-        )
-    }
-
-    /// Execute labeled sources, verify hits, and capture a retrieval trace.
-    pub fn retrieve_traced_verified<S: SubjectRef, Scope, Filter, Context, A, E, Verifier>(
-        &self,
-        plan: RoutePlan,
-        sources: LabeledSourceList<'_, S, Scope, Filter, Context, A, E>,
-        query: &PortolanQuery<Scope, Filter>,
-        context: &RetrievalContext<Context>,
-        budget: RetrievalBudget,
-        verifier: &Verifier,
-        out: &mut dyn CandidateSink<S, A, E>,
-    ) -> RetrievalTrace<RouteStage>
-    where
-        Verifier: HitVerifier<S, Context, A, E>,
-    {
-        self.retrieve_traced_verified_with_policy(
-            plan,
-            RoutePolicy::exhaustive(),
-            sources,
-            query,
-            context,
-            budget,
-            verifier,
-            out,
-        )
-    }
-
-    /// Execute labeled sources with an explicit stop policy and verifier, and capture a retrieval trace.
-    pub fn retrieve_traced_verified_with_policy<
+        SourceId: Clone,
         S: SubjectRef,
-        Scope,
-        Filter,
-        Context,
-        A,
-        E,
-        Verifier,
-    >(
-        &self,
-        plan: RoutePlan,
-        policy: RoutePolicy,
-        sources: LabeledSourceList<'_, S, Scope, Filter, Context, A, E>,
-        query: &PortolanQuery<Scope, Filter>,
-        context: &RetrievalContext<Context>,
-        budget: RetrievalBudget,
-        verifier: &Verifier,
-        out: &mut dyn CandidateSink<S, A, E>,
-    ) -> RetrievalTrace<RouteStage>
-    where
         Verifier: HitVerifier<S, Context, A, E>,
     {
-        let source_refs: Vec<_> = sources.iter().map(|(_, source)| *source).collect();
-        let mut trace = RetrievalTrace::new(query.raw.clone(), budget);
-        let _ = Self::route(
-            plan,
-            policy,
-            &source_refs,
-            query,
-            context,
-            budget,
-            verifier,
-            out,
-            Some((&mut trace, sources)),
-        );
-        trace
-    }
+        let mut records: Vec<SourceRecord<SourceId>> = sources
+            .iter()
+            .map(|source| SourceRecord {
+                id: source.id.clone(),
+                stage: source.stage,
+                status: if request.plan.includes(source.stage) {
+                    SourceStatus::StoppedBeforeStage
+                } else {
+                    SourceStatus::StageNotInPlan
+                },
+                counts: HitCounts::default(),
+                diagnostics: Vec::new(),
+            })
+            .collect();
+        let mut hits = Vec::new();
+        let mut stages = Vec::new();
+        let mut totals = HitCounts::default();
+        let mut decisions = Vec::new();
+        let mut stop = None;
 
-    fn route<S: SubjectRef, Scope, Filter, Context, A, E, Verifier>(
-        plan: RoutePlan,
-        policy: RoutePolicy,
-        sources: SourceList<'_, S, Scope, Filter, Context, A, E>,
-        query: &PortolanQuery<Scope, Filter>,
-        context: &RetrievalContext<Context>,
-        budget: RetrievalBudget,
-        verifier: &Verifier,
-        out: &mut dyn CandidateSink<S, A, E>,
-        mut trace: MaybeTraceState<'_, S, Scope, Filter, Context, A, E>,
-    ) -> RouteStats
-    where
-        Verifier: HitVerifier<S, Context, A, E>,
-    {
-        let mut stats = RouteStats::default();
-        let mut retained = RetainedHits::new();
+        for &stage in request.plan.stages() {
+            let mut stage_counts = HitCounts::default();
+            let mut sources_visited = 0_u32;
 
-        for stage in plan.stages() {
-            let mut visited_this_stage = false;
-            let mut stage_sources_visited = 0_u32;
-            let stage_hit_base = stats.hits_emitted;
-            let stage_duplicate_base = stats.duplicates_suppressed;
-            let stage_replace_base = stats.hits_replaced;
-            let stage_rejected_base = stats.hits_rejected;
-
-            for (source_index, source) in sources.iter().enumerate() {
-                if source.stage() != *stage {
+            for (position, source) in sources.iter().enumerate() {
+                if source.stage != stage {
                     continue;
                 }
 
-                visited_this_stage = true;
-                stats.sources_visited += 1;
-                stage_sources_visited += 1;
-                if let Some((trace, labeled_sources)) = &mut trace {
-                    trace.record_visit(*stage, labeled_sources[source_index].0);
-                }
-
-                let mut routing_sink = RoutingSink::new(
-                    &mut retained,
-                    context,
+                let record = &mut records[position];
+                record.status = SourceStatus::Visited;
+                let mut sink = RoutingSink {
+                    hits: &mut hits,
+                    diagnostics: &mut record.diagnostics,
+                    decisions: match request.explain {
+                        RouteExplain::Summary => None,
+                        RouteExplain::Decisions => Some(&mut decisions),
+                    },
+                    source_id: &source.id,
+                    source_index: SourceIndex::new(position),
+                    stage,
+                    context: request.context,
                     verifier,
-                    policy.reconciliation_policy,
+                    reconciliation: request.policy.reconciliation_policy,
+                    counts: HitCounts::default(),
+                };
+                source.source.retrieve_into(
+                    request.query,
+                    request.context,
+                    request.budget,
+                    &mut sink,
                 );
-                source.retrieve_into(query, context, budget, &mut routing_sink);
-                stats.hits_emitted = stats
-                    .hits_emitted
-                    .checked_add(routing_sink.hits_emitted())
-                    .expect("route hit count overflow");
-                stats.duplicates_suppressed = stats
-                    .duplicates_suppressed
-                    .checked_add(routing_sink.duplicates_suppressed())
-                    .expect("route duplicate suppression count overflow");
-                stats.hits_replaced = stats
-                    .hits_replaced
-                    .checked_add(routing_sink.hits_replaced())
-                    .expect("route replacement count overflow");
-                stats.hits_rejected = stats
-                    .hits_rejected
-                    .checked_add(routing_sink.hits_rejected())
-                    .expect("route verification rejection count overflow");
+                let counts = sink.counts;
+                record.counts = counts;
+                stage_counts.accumulate(counts);
+                add(&mut sources_visited, 1);
             }
 
-            if visited_this_stage {
-                let stage_hits_emitted = stats.hits_emitted - stage_hit_base;
-                let stage_duplicates_suppressed =
-                    stats.duplicates_suppressed - stage_duplicate_base;
-                let stage_hits_replaced = stats.hits_replaced - stage_replace_base;
-                let stage_hits_rejected = stats.hits_rejected - stage_rejected_base;
-                stats.stages_visited = stats
-                    .stages_visited
-                    .checked_add(1)
-                    .expect("route stage count overflow");
-                if let Some((trace, _)) = &mut trace {
-                    trace.record_stage(
-                        *stage,
-                        stage_sources_visited,
-                        stage_hits_emitted,
-                        stage_duplicates_suppressed,
-                        stage_hits_replaced,
-                        stage_hits_rejected,
-                    );
-                }
+            if sources_visited == 0 {
+                continue;
+            }
 
-                if let Some(stop_reason) =
-                    stop_reason_for_stage(policy, *stage, stage_hits_emitted, stats.hits_emitted)
-                {
-                    stats.stop_reason = Some(stop_reason.clone());
-                    if let Some((trace, _)) = &mut trace {
-                        trace.record_stop_reason(stop_reason);
-                    }
-                    break;
-                }
+            totals.accumulate(stage_counts);
+            stages.push(StageRecord {
+                stage,
+                sources_visited,
+                counts: stage_counts,
+            });
+
+            stop = stop_reason(
+                request.policy,
+                stage,
+                stage_counts.admitted,
+                totals.admitted,
+            );
+            if stop.is_some() {
+                break;
             }
         }
 
-        for hit in retained.into_hits() {
-            out.push(hit);
+        RouteOutcome {
+            hits,
+            report: RouteReport {
+                plan: request.plan,
+                policy: request.policy,
+                budget: request.budget,
+                sources: records,
+                stages,
+                totals,
+                stop,
+                decisions,
+            },
         }
-
-        stats
     }
 }
 
-fn stop_reason_for_stage(
+fn stop_reason(
     policy: RoutePolicy,
     stage: RouteStage,
-    stage_hits_emitted: u32,
-    total_hits_emitted: u32,
-) -> Option<StopReason<RouteStage>> {
+    stage_admitted: u32,
+    total_admitted: u32,
+) -> Option<StopReason> {
     if let Some(limit) = policy.stop_after_stage_hits
-        && stage_hits_emitted >= limit
+        && stage_admitted >= limit
     {
-        return Some(StopReason::StageHitLimitReached {
+        return Some(StopReason::StageHitLimit {
             stage,
-            hits_emitted: stage_hits_emitted,
+            admitted: stage_admitted,
         });
     }
 
     if let Some(limit) = policy.stop_after_total_hits
-        && total_hits_emitted >= limit
+        && total_admitted >= limit
     {
-        return Some(StopReason::TotalHitLimitReached {
+        return Some(StopReason::TotalHitLimit {
             stage,
-            hits_emitted: total_hits_emitted,
+            admitted: total_admitted,
         });
     }
 
     None
 }
 
-struct RetainedHits<S: SubjectRef, A, E> {
-    hits: Vec<PortolanHit<S, A, E>>,
+/// Sink handed to one source during a routed pass.
+///
+/// It verifies and reconciles each candidate against the hits retained so
+/// far, and attributes counts, diagnostics, and decisions to its source.
+struct RoutingSink<'a, SourceId, S: SubjectRef, Context, A, E, Verifier> {
+    hits: &'a mut Vec<RoutedHit<SourceId, S, A, E>>,
+    diagnostics: &'a mut Vec<SourceDiagnostic>,
+    decisions: Option<&'a mut Vec<HitDecision<S>>>,
+    source_id: &'a SourceId,
+    source_index: SourceIndex,
+    stage: RouteStage,
+    context: &'a RetrievalContext<Context>,
+    verifier: &'a Verifier,
+    reconciliation: ReconciliationPolicy,
+    counts: HitCounts,
 }
 
-impl<S: SubjectRef, A, E> RetainedHits<S, A, E> {
-    fn new() -> Self {
-        Self { hits: Vec::new() }
-    }
-
-    /// Position of the first retained hit for `subject`.
+impl<SourceId, S: SubjectRef, Context, A, E, Verifier>
+    RoutingSink<'_, SourceId, S, Context, A, E, Verifier>
+where
+    SourceId: Clone,
+{
+    /// Position of the retained hit for `subject`.
     ///
     /// Under the subject-reconciling policies each subject is retained at most
     /// once, so the first match is the only one.
-    fn subject_index(&self, subject: &S) -> Option<usize> {
-        self.hits.iter().position(|hit| &hit.subject == subject)
-    }
-
-    fn retain(&mut self, hit: PortolanHit<S, A, E>) {
-        self.hits.push(hit);
-    }
-
-    fn replace(&mut self, index: usize, hit: PortolanHit<S, A, E>) {
-        self.hits[index] = hit;
-    }
-
-    fn existing_score(&self, index: usize) -> Score {
-        self.hits[index].score
-    }
-
-    fn into_hits(self) -> Vec<PortolanHit<S, A, E>> {
+    fn retained_index(&self, subject: &S) -> Option<usize> {
         self.hits
+            .iter()
+            .position(|routed| &routed.hit.subject == subject)
     }
-}
 
-struct RoutingSink<'a, S: SubjectRef, Context, A, E, Verifier> {
-    retained: &'a mut RetainedHits<S, A, E>,
-    context: &'a RetrievalContext<Context>,
-    verifier: &'a Verifier,
-    reconciliation_policy: ReconciliationPolicy,
-    hits_emitted: u32,
-    duplicates_suppressed: u32,
-    hits_replaced: u32,
-    hits_rejected: u32,
-}
-
-impl<'a, S: SubjectRef, Context, A, E, Verifier> RoutingSink<'a, S, Context, A, E, Verifier>
-where
-    Verifier: HitVerifier<S, Context, A, E>,
-{
-    fn new(
-        retained: &'a mut RetainedHits<S, A, E>,
-        context: &'a RetrievalContext<Context>,
-        verifier: &'a Verifier,
-        reconciliation_policy: ReconciliationPolicy,
-    ) -> Self {
-        Self {
-            retained,
-            context,
-            verifier,
-            reconciliation_policy,
-            hits_emitted: 0,
-            duplicates_suppressed: 0,
-            hits_replaced: 0,
-            hits_rejected: 0,
+    fn routed(&self, hit: PortolanHit<S, A, E>) -> RoutedHit<SourceId, S, A, E> {
+        RoutedHit {
+            source: self.source_id.clone(),
+            source_index: self.source_index,
+            stage: self.stage,
+            hit,
         }
     }
 
-    fn hits_emitted(&self) -> u32 {
-        self.hits_emitted
+    fn decide(&mut self, subject: &S, kind: DecisionKind) {
+        if let Some(decisions) = &mut self.decisions {
+            decisions.push(HitDecision {
+                source: self.source_index,
+                subject: subject.clone(),
+                kind,
+            });
+        }
     }
 
-    fn duplicates_suppressed(&self) -> u32 {
-        self.duplicates_suppressed
-    }
-
-    fn hits_replaced(&self) -> u32 {
-        self.hits_replaced
-    }
-
-    fn hits_rejected(&self) -> u32 {
-        self.hits_rejected
+    fn admit(&mut self, hit: PortolanHit<S, A, E>) {
+        let routed = self.routed(hit);
+        self.hits.push(routed);
+        add(&mut self.counts.admitted, 1);
     }
 }
 
-impl<S: SubjectRef, Context, A, E, Verifier> CandidateSink<S, A, E>
-    for RoutingSink<'_, S, Context, A, E, Verifier>
+impl<SourceId, S: SubjectRef, Context, A, E, Verifier> CandidateSink<S, A, E>
+    for RoutingSink<'_, SourceId, S, Context, A, E, Verifier>
 where
+    SourceId: Clone,
     Verifier: HitVerifier<S, Context, A, E>,
 {
     fn push(&mut self, mut hit: PortolanHit<S, A, E>) {
-        if matches!(
-            self.verifier.verify_hit(&mut hit, self.context),
-            VerificationOutcome::Reject
-        ) {
-            self.hits_rejected = self
-                .hits_rejected
-                .checked_add(1)
-                .expect("counting sink verification rejection overflow");
+        add(&mut self.counts.offered, 1);
+
+        if self.verifier.verify_hit(&mut hit, self.context) == VerificationOutcome::Reject {
+            add(&mut self.counts.rejected, 1);
+            self.decide(&hit.subject, DecisionKind::Rejected);
             return;
         }
 
-        match self.reconciliation_policy {
-            ReconciliationPolicy::RetainAll => {
-                self.retained.retain(hit);
-                self.hits_emitted = self
-                    .hits_emitted
-                    .checked_add(1)
-                    .expect("counting sink hit count overflow");
+        let existing = match self.reconciliation {
+            ReconciliationPolicy::RetainAll => None,
+            ReconciliationPolicy::KeepFirstBySubject | ReconciliationPolicy::KeepBestByScore => {
+                self.retained_index(&hit.subject)
             }
-            ReconciliationPolicy::KeepFirstBySubject => {
-                if self.retained.subject_index(&hit.subject).is_some() {
-                    self.duplicates_suppressed = self
-                        .duplicates_suppressed
-                        .checked_add(1)
-                        .expect("counting sink duplicate suppression overflow");
-                    return;
-                }
+        };
+        let Some(index) = existing else {
+            self.admit(hit);
+            return;
+        };
 
-                self.retained.retain(hit);
-                self.hits_emitted = self
-                    .hits_emitted
-                    .checked_add(1)
-                    .expect("counting sink hit count overflow");
-            }
-            ReconciliationPolicy::KeepBestByScore => {
-                if let Some(index) = self.retained.subject_index(&hit.subject) {
-                    if hit.score > self.retained.existing_score(index) {
-                        self.retained.replace(index, hit);
-                        self.hits_replaced = self
-                            .hits_replaced
-                            .checked_add(1)
-                            .expect("counting sink replacement overflow");
-                    } else {
-                        self.duplicates_suppressed = self
-                            .duplicates_suppressed
-                            .checked_add(1)
-                            .expect("counting sink duplicate suppression overflow");
-                    }
-                    return;
-                }
-
-                self.retained.retain(hit);
-                self.hits_emitted = self
-                    .hits_emitted
-                    .checked_add(1)
-                    .expect("counting sink hit count overflow");
-            }
+        let retained = &self.hits[index];
+        let previous = retained.source_index;
+        let replaces = self.reconciliation == ReconciliationPolicy::KeepBestByScore
+            && hit.score > retained.hit.score;
+        if replaces {
+            self.decide(
+                &hit.subject,
+                DecisionKind::Replacing {
+                    displaced: previous,
+                },
+            );
+            self.hits[index] = self.routed(hit);
+            add(&mut self.counts.replacing, 1);
+        } else {
+            self.decide(&hit.subject, DecisionKind::Suppressed { kept: previous });
+            add(&mut self.counts.suppressed, 1);
         }
+    }
+
+    fn diagnose(&mut self, diagnostic: SourceDiagnostic) {
+        self.diagnostics.push(diagnostic);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{HitVerifier, HitVerifierExt, VerificationOutcome, subject_verifier};
-    use portolan_core::{PortolanHit, RetrievalContext, RetrievalOrigin, Score};
+    use super::{
+        DecisionKind, HitCounts, HitDecision, HitVerifier, HitVerifierExt, InvalidRoutePlan,
+        NoopHitVerifier, ReconciliationPolicy, RetrievalRouter, RouteExplain, RoutePlan,
+        RoutePolicy, RouteRequest, RouteSource, RouteStage, SourceIndex, SourceStatus, StopReason,
+        VerificationOutcome, subject_verifier,
+    };
+    use alloc::vec::Vec;
+    use portolan_core::{PortolanHit, RetrievalBudget, RetrievalContext, RetrievalOrigin, Score};
+    use portolan_query::PortolanQuery;
+    use portolan_source::{BudgetLimit, CandidateSink, RetrievalSource, SourceDiagnostic};
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     struct DemoSubject(&'static str);
@@ -946,5 +1116,270 @@ mod tests {
             VerificationOutcome::Reject
         );
         assert_eq!(hit.score, Score::new(1.0));
+    }
+
+    /// Source that pushes a fixed list of `(subject, score)` hits and then a
+    /// fixed list of diagnostics.
+    struct ListSource {
+        hits: &'static [(&'static str, f32)],
+        diagnostics: &'static [SourceDiagnostic],
+    }
+
+    impl ListSource {
+        const fn hits(hits: &'static [(&'static str, f32)]) -> Self {
+            Self {
+                hits,
+                diagnostics: &[],
+            }
+        }
+    }
+
+    impl RetrievalSource<DemoSubject> for ListSource {
+        fn retrieve_into(
+            &self,
+            _query: &PortolanQuery,
+            _context: &RetrievalContext,
+            _budget: RetrievalBudget,
+            out: &mut dyn CandidateSink<DemoSubject>,
+        ) {
+            for &(subject, score) in self.hits {
+                out.push(PortolanHit::new(
+                    DemoSubject(subject),
+                    Score::new(score),
+                    RetrievalOrigin::ContextCache,
+                ));
+            }
+            for &diagnostic in self.diagnostics {
+                out.diagnose(diagnostic);
+            }
+        }
+    }
+
+    fn assert_balanced(counts: HitCounts, what: &str) {
+        assert_eq!(
+            counts.offered,
+            counts.admitted + counts.rejected + counts.suppressed + counts.replacing,
+            "{what}: every offered candidate is counted exactly once in {counts:?}"
+        );
+    }
+
+    #[test]
+    fn report_accounts_for_every_candidate_by_source_and_stage() {
+        let index = ListSource::hits(&[("camera", 1.0), ("light", 0.5), ("stale", 0.9)]);
+        let recent = ListSource::hits(&[("camera", 2.0), ("light", 0.1), ("mesh", 0.3)]);
+        let remote = ListSource::hits(&[("camera", 9.0)]);
+        let sources = [
+            RouteSource::new("index", RouteStage::Materialized, &index),
+            RouteSource::new("recent", RouteStage::Contextual, &recent),
+            RouteSource::new("remote", RouteStage::Virtual, &remote),
+        ];
+        let plan = RoutePlan::from_stages(&[RouteStage::Materialized, RouteStage::Contextual])
+            .expect("distinct stages form a plan");
+        let policy = RoutePolicy {
+            reconciliation_policy: ReconciliationPolicy::KeepBestByScore,
+            ..RoutePolicy::exhaustive()
+        };
+        let query = PortolanQuery::text("c");
+        let context = RetrievalContext::default();
+        let request = RouteRequest::new(&query, &context)
+            .with_plan(plan)
+            .with_policy(policy)
+            .with_explain(RouteExplain::Decisions);
+        let verifier = subject_verifier(|subject: &DemoSubject, _context: &RetrievalContext| {
+            subject.0 != "stale"
+        });
+
+        let outcome = RetrievalRouter::new().route(&request, &sources, &verifier);
+        let report = &outcome.report;
+
+        let retained: Vec<_> = outcome
+            .hits
+            .iter()
+            .map(|routed| (routed.source, routed.hit.subject.0))
+            .collect();
+        assert_eq!(
+            retained,
+            [("recent", "camera"), ("index", "light"), ("recent", "mesh")],
+            "camera is replaced in place by the higher-scoring recent hit"
+        );
+        assert_eq!(outcome.hits[0].source_index, SourceIndex::new(1));
+        assert_eq!(outcome.hits[0].stage, RouteStage::Contextual);
+
+        let statuses: Vec<_> = report.sources.iter().map(|record| record.status).collect();
+        assert_eq!(
+            statuses,
+            [
+                SourceStatus::Visited,
+                SourceStatus::Visited,
+                SourceStatus::StageNotInPlan
+            ]
+        );
+        assert_eq!(
+            report.sources[0].counts,
+            HitCounts {
+                offered: 3,
+                admitted: 2,
+                rejected: 1,
+                suppressed: 0,
+                replacing: 0,
+            }
+        );
+        assert_eq!(
+            report.sources[1].counts,
+            HitCounts {
+                offered: 3,
+                admitted: 1,
+                rejected: 0,
+                suppressed: 1,
+                replacing: 1,
+            }
+        );
+        assert_eq!(report.sources[2].counts, HitCounts::default());
+
+        for record in &report.sources {
+            assert_balanced(record.counts, record.id);
+        }
+        for stage in &report.stages {
+            assert_balanced(stage.counts, "stage");
+        }
+        assert_balanced(report.totals, "totals");
+        assert_eq!(
+            report.stages.len(),
+            2,
+            "only the planned stages are entered"
+        );
+        assert_eq!(report.totals.admitted, 3);
+        assert_eq!(report.stop, None);
+
+        assert_eq!(
+            report.decisions,
+            [
+                HitDecision {
+                    source: SourceIndex::new(0),
+                    subject: DemoSubject("stale"),
+                    kind: DecisionKind::Rejected,
+                },
+                HitDecision {
+                    source: SourceIndex::new(1),
+                    subject: DemoSubject("camera"),
+                    kind: DecisionKind::Replacing {
+                        displaced: SourceIndex::new(0),
+                    },
+                },
+                HitDecision {
+                    source: SourceIndex::new(1),
+                    subject: DemoSubject("light"),
+                    kind: DecisionKind::Suppressed {
+                        kept: SourceIndex::new(0),
+                    },
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn summary_requests_record_no_decisions() {
+        let index = ListSource::hits(&[("camera", 1.0)]);
+        let recent = ListSource::hits(&[("camera", 1.0)]);
+        let sources = [
+            RouteSource::new("index", RouteStage::Materialized, &index),
+            RouteSource::new("recent", RouteStage::Contextual, &recent),
+        ];
+        let query = PortolanQuery::text("c");
+        let context = RetrievalContext::default();
+        let request = RouteRequest::new(&query, &context).with_policy(RoutePolicy {
+            reconciliation_policy: ReconciliationPolicy::KeepFirstBySubject,
+            ..RoutePolicy::exhaustive()
+        });
+
+        let outcome = RetrievalRouter::new().route(&request, &sources, &NoopHitVerifier);
+
+        assert_eq!(outcome.report.totals.suppressed, 1);
+        assert!(outcome.report.decisions.is_empty());
+    }
+
+    #[test]
+    fn stop_policy_marks_later_sources_stopped_before_their_stage() {
+        let index = ListSource::hits(&[("camera", 1.0), ("light", 0.5)]);
+        let recent = ListSource::hits(&[("mesh", 0.3)]);
+        let sources = [
+            RouteSource::new("index", RouteStage::Materialized, &index),
+            RouteSource::new("recent", RouteStage::Contextual, &recent),
+        ];
+        let query = PortolanQuery::text("c");
+        let context = RetrievalContext::default();
+        let request = RouteRequest::new(&query, &context).with_policy(RoutePolicy {
+            stop_after_stage_hits: Some(2),
+            ..RoutePolicy::exhaustive()
+        });
+
+        let outcome = RetrievalRouter::new().route(&request, &sources, &NoopHitVerifier);
+
+        assert_eq!(
+            outcome.report.stop,
+            Some(StopReason::StageHitLimit {
+                stage: RouteStage::Materialized,
+                admitted: 2,
+            })
+        );
+        assert_eq!(
+            outcome.report.sources[1].status,
+            SourceStatus::StoppedBeforeStage
+        );
+        assert_eq!(outcome.report.stages.len(), 1);
+    }
+
+    #[test]
+    fn source_diagnostics_land_on_the_reporting_source() {
+        let index = ListSource {
+            hits: &[],
+            diagnostics: &[SourceDiagnostic::FilterDeclined],
+        };
+        let visible = ListSource {
+            hits: &[("camera", 1.0)],
+            diagnostics: &[SourceDiagnostic::BudgetExhausted {
+                limit: BudgetLimit::VirtualExpansions,
+            }],
+        };
+        let sources = [
+            RouteSource::new("index", RouteStage::Materialized, &index),
+            RouteSource::new("visible", RouteStage::Virtual, &visible),
+        ];
+        let query = PortolanQuery::text("c");
+        let context = RetrievalContext::default();
+
+        let outcome = RetrievalRouter::new().route(
+            &RouteRequest::new(&query, &context),
+            &sources,
+            &NoopHitVerifier,
+        );
+
+        assert_eq!(
+            outcome.report.sources[0].diagnostics,
+            [SourceDiagnostic::FilterDeclined]
+        );
+        assert_eq!(
+            outcome.report.sources[1].diagnostics,
+            [SourceDiagnostic::BudgetExhausted {
+                limit: BudgetLimit::VirtualExpansions,
+            }]
+        );
+    }
+
+    #[test]
+    fn route_plans_reject_empty_and_repeated_stage_lists() {
+        assert_eq!(RoutePlan::from_stages(&[]), Err(InvalidRoutePlan::Empty));
+        assert_eq!(
+            RoutePlan::from_stages(&[RouteStage::Virtual, RouteStage::Virtual]),
+            Err(InvalidRoutePlan::RepeatedStage(RouteStage::Virtual))
+        );
+        assert_eq!(
+            RoutePlan::from_stages(&[
+                RouteStage::Materialized,
+                RouteStage::Contextual,
+                RouteStage::Virtual,
+            ]),
+            Ok(RoutePlan::standard())
+        );
     }
 }

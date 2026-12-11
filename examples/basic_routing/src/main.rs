@@ -12,9 +12,11 @@ use portolan_core::{
 use portolan_ingest::{FieldAlias, build_leit_index};
 use portolan_leit::{CatalogHitEnricher, CatalogSubjectMapper, LeitSource};
 use portolan_query::{ParsedQuery, PortolanQuery};
-use portolan_route::{RetrievalRouter, RoutePlan, RouteStage, StagedRetrievalSource};
+use portolan_route::{
+    NoopHitVerifier, RetrievalRouter, RouteRequest, RouteSource, RouteStage, SourceStatus,
+};
 use portolan_schema::{MaterializedField, ProjectSubject, ProjectionCatalog, SubjectProjection};
-use portolan_source::{CandidateBuffer, CandidateSink, RetrievalSource};
+use portolan_source::{CandidateSink, RetrievalSource};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum DemoSubject {
@@ -34,9 +36,8 @@ struct CommandMetadata {
     title: &'static str,
 }
 
-type DemoSourceRef<'a> =
-    &'a dyn StagedRetrievalSource<DemoSubject, (), (), (), StandardAffordance, &'static str>;
-type LabeledDemoSource<'a> = (&'a str, DemoSourceRef<'a>);
+type DemoRouteSource<'a> =
+    RouteSource<'a, &'static str, DemoSubject, (), (), (), StandardAffordance, &'static str>;
 
 struct CommandProjector;
 
@@ -85,50 +86,6 @@ impl RetrievalSource<DemoSubject, (), (), (), StandardAffordance, &'static str> 
                 .with_affordances(vec![Affordance::new(StandardAffordance::Open)]),
             );
         }
-    }
-}
-
-impl StagedRetrievalSource<DemoSubject, (), (), (), StandardAffordance, &'static str>
-    for ContextSource
-{
-    fn stage(&self) -> RouteStage {
-        RouteStage::Contextual
-    }
-}
-
-struct MaterializedSource<Inner> {
-    inner: Inner,
-}
-
-impl<Inner> MaterializedSource<Inner> {
-    fn new(inner: Inner) -> Self {
-        Self { inner }
-    }
-}
-
-impl<Inner> RetrievalSource<DemoSubject, (), (), (), StandardAffordance, &'static str>
-    for MaterializedSource<Inner>
-where
-    Inner: RetrievalSource<DemoSubject, (), (), (), StandardAffordance, &'static str>,
-{
-    fn retrieve_into(
-        &self,
-        query: &PortolanQuery,
-        context: &RetrievalContext,
-        budget: RetrievalBudget,
-        out: &mut dyn CandidateSink<DemoSubject, StandardAffordance, &'static str>,
-    ) {
-        self.inner.retrieve_into(query, context, budget, out);
-    }
-}
-
-impl<Inner> StagedRetrievalSource<DemoSubject, (), (), (), StandardAffordance, &'static str>
-    for MaterializedSource<Inner>
-where
-    Inner: RetrievalSource<DemoSubject, (), (), (), StandardAffordance, &'static str>,
-{
-    fn stage(&self) -> RouteStage {
-        RouteStage::Materialized
     }
 }
 
@@ -228,74 +185,75 @@ fn main() {
         ],
     )
     .expect("catalog should materialize into a Leit index");
-    let materialized = MaterializedSource::new(
-        LeitSource::new(
-            &index,
-            CatalogSubjectMapper::new(&catalog),
-            SearchScorer::bm25(),
-        )
-        .with_enricher(
-            CatalogHitEnricher::new(&catalog).with_first_field_evidence("title_projection"),
-        ),
-    );
+    let materialized = LeitSource::new(
+        &index,
+        CatalogSubjectMapper::new(&catalog),
+        SearchScorer::bm25(),
+    )
+    .with_enricher(CatalogHitEnricher::new(&catalog).with_first_field_evidence("title_projection"));
     let contextual = ContextSource;
-    let sources: [LabeledDemoSource<'_>; 2] = [
-        ("leit.materialized", &materialized),
-        ("context.recent", &contextual),
+    let sources: [DemoRouteSource<'_>; 2] = [
+        RouteSource::new("leit.materialized", RouteStage::Materialized, &materialized),
+        RouteSource::new("context.recent", RouteStage::Contextual, &contextual),
     ];
-    let router = RetrievalRouter::new();
-    let plan = RoutePlan::standard();
     let query = PortolanQuery::<(), ()>::text("open");
-    let mut sink = CandidateBuffer::<DemoSubject, StandardAffordance, &'static str>::new();
+    let context = RetrievalContext::default();
+    let request = RouteRequest::new(&query, &context);
 
-    println!("2. Build a Leit-backed materialized source and one contextual source");
-    println!("   - source 1 stage: {}", stage_label(materialized.stage()));
-    println!("   - source 2 stage: {}", stage_label(contextual.stage()));
+    println!("2. Register a Leit-backed materialized source and one contextual source");
+    for source in &sources {
+        println!("   - {}: stage {}", source.id, stage_label(source.stage));
+    }
     println!();
     println!("3. Route query {:?}", query.raw);
     println!(
-        "   - stage order: {} -> {} -> {}",
-        stage_label(plan.stages()[0]),
-        stage_label(plan.stages()[1]),
-        stage_label(plan.stages()[2])
+        "   - stage order: {}",
+        request
+            .plan
+            .stages()
+            .iter()
+            .map(|stage| stage_label(*stage))
+            .collect::<Vec<_>>()
+            .join(" -> ")
     );
     println!(
         "   - budget: {} candidates/source, {} virtual expansions, {} nodes, {}us",
-        RetrievalBudget::interactive_default().max_candidates_per_source,
-        RetrievalBudget::interactive_default().max_virtual_expansions,
-        RetrievalBudget::interactive_default().max_nodes_scanned,
-        RetrievalBudget::interactive_default().max_time_us
+        request.budget.max_candidates_per_source,
+        request.budget.max_virtual_expansions,
+        request.budget.max_nodes_scanned,
+        request.budget.max_time_us
     );
     println!();
 
-    let trace = router.retrieve_traced(
-        plan,
-        &sources,
-        &query,
-        &RetrievalContext::default(),
-        RetrievalBudget::interactive_default(),
-        &mut sink,
-    );
+    let outcome = RetrievalRouter::new().route(&request, &sources, &NoopHitVerifier);
 
-    println!("4. Results");
-    println!(
-        "   visited {} stages across {} sources",
-        trace.stages_visited, trace.sources_visited
-    );
-    println!("   trace:");
-    for visit in &trace.visits {
+    println!("4. Report");
+    for record in &outcome.report.sources {
+        let ran = if record.status == SourceStatus::Visited {
+            "ran"
+        } else {
+            "did not run"
+        };
         println!(
-            "     - stage={} source={}",
-            stage_label(visit.stage),
-            visit.source
+            "   - {} ({}) {}: offered={} admitted={} diagnostics={:?}",
+            record.id,
+            stage_label(record.stage),
+            ran,
+            record.counts.offered,
+            record.counts.admitted,
+            record.diagnostics
         );
     }
-    for (index, hit) in sink.as_slice().iter().enumerate() {
+    println!();
+    println!("5. Results");
+    for (index, routed) in outcome.hits.iter().enumerate() {
+        let hit = &routed.hit;
         println!(
-            "   {}. {} | score={:.3} | origin={}",
+            "   {}. {} | score={:.3} | source={} | origin={}",
             index + 1,
             subject_label(&hit.subject),
             hit.score.as_f32(),
+            routed.source,
             origin_label(hit.origin)
         );
         if !hit.affordances.is_empty() {

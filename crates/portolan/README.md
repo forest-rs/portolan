@@ -15,8 +15,8 @@ Top-level exports cover the common retrieval path:
 - arena-based structured filter programs
 - query envelopes
 - live sessions and incremental search events
-- candidate buffers and source traits
-- staged routing, verification, and reconciliation
+- candidate buffers, source traits, and source diagnostics
+- staged routing, verification, reconciliation, and the route report
 
 Lower-level or heavier layers remain under nested modules and explicit
 features:
@@ -25,8 +25,6 @@ features:
 - `portolan::ingest` with feature `ingest`
 - `portolan::leit` with feature `leit`
 - `portolan::live` always available for the session-based retrieval path
-- `portolan::observe` always available because routed tracing is part of the
-  main retrieval path
 
 The facade is curated, not exhaustive. Lower-level crates remain available when
 you want narrower dependencies or more explicit ownership boundaries.

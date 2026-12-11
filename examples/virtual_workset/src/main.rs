@@ -19,9 +19,9 @@ use portolan_leit::{
     CatalogHitEnricher, CatalogSubjectMapper, LeitSource, StructuredFilterLowerer,
 };
 use portolan_query::{ParsedQuery, PortolanQuery};
-use portolan_route::{RetrievalRouter, RoutePlan, RouteStage, StagedRetrievalSource};
+use portolan_route::{NoopHitVerifier, RetrievalRouter, RouteRequest, RouteSource, RouteStage};
 use portolan_schema::{MaterializedField, ProjectSubject, ProjectionCatalog, SubjectProjection};
-use portolan_source::{CandidateBuffer, CandidateSink, RetrievalSource};
+use portolan_source::{BudgetLimit, CandidateSink, RetrievalSource, SourceDiagnostic};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum DemoSubject {
@@ -136,10 +136,6 @@ impl
         let mut matches = 0_usize;
 
         for entity in &workset.entities {
-            if matches >= limit {
-                break;
-            }
-
             if !entity.label.to_ascii_lowercase().contains(&text) {
                 continue;
             }
@@ -148,6 +144,15 @@ impl
                 && !filter.matches(entity, &VisibleEntityMatcher)
             {
                 continue;
+            }
+
+            if matches >= limit {
+                // More entities match than the budget allows: say so rather
+                // than return a silently truncated list.
+                out.diagnose(SourceDiagnostic::BudgetExhausted {
+                    limit: BudgetLimit::VirtualExpansions,
+                });
+                break;
             }
 
             matches += 1;
@@ -164,85 +169,6 @@ impl
                 ]),
             );
         }
-    }
-}
-
-impl
-    StagedRetrievalSource<
-        DemoSubject,
-        (),
-        FilterExpr<DemoFilterField>,
-        VisibleWorkset,
-        StandardAffordance,
-        DemoEvidence,
-    > for VisibleWorksetSource
-{
-    fn stage(&self) -> RouteStage {
-        RouteStage::Virtual
-    }
-}
-
-struct MaterializedSource<Inner> {
-    inner: Inner,
-}
-
-impl<Inner> MaterializedSource<Inner> {
-    fn new(inner: Inner) -> Self {
-        Self { inner }
-    }
-}
-
-impl<Inner>
-    RetrievalSource<
-        DemoSubject,
-        (),
-        FilterExpr<DemoFilterField>,
-        VisibleWorkset,
-        StandardAffordance,
-        DemoEvidence,
-    > for MaterializedSource<Inner>
-where
-    Inner: RetrievalSource<
-            DemoSubject,
-            (),
-            FilterExpr<DemoFilterField>,
-            VisibleWorkset,
-            StandardAffordance,
-            DemoEvidence,
-        >,
-{
-    fn retrieve_into(
-        &self,
-        query: &PortolanQuery<(), FilterExpr<DemoFilterField>>,
-        context: &DemoContext,
-        budget: RetrievalBudget,
-        out: &mut dyn CandidateSink<DemoSubject, StandardAffordance, DemoEvidence>,
-    ) {
-        self.inner.retrieve_into(query, context, budget, out);
-    }
-}
-
-impl<Inner>
-    StagedRetrievalSource<
-        DemoSubject,
-        (),
-        FilterExpr<DemoFilterField>,
-        VisibleWorkset,
-        StandardAffordance,
-        DemoEvidence,
-    > for MaterializedSource<Inner>
-where
-    Inner: RetrievalSource<
-            DemoSubject,
-            (),
-            FilterExpr<DemoFilterField>,
-            VisibleWorkset,
-            StandardAffordance,
-            DemoEvidence,
-        >,
-{
-    fn stage(&self) -> RouteStage {
-        RouteStage::Materialized
     }
 }
 
@@ -330,32 +256,36 @@ fn main() {
         ],
     )
     .expect("catalog should materialize into a Leit index");
-    let materialized = MaterializedSource::new(
-        LeitSource::new(
-            &index,
-            CatalogSubjectMapper::new(&catalog),
-            SearchScorer::bm25(),
-        )
-        .with_filter_lowerer(StructuredFilterLowerer::new(
-            |predicate: &FilterPredicate<DemoFilterField, ScalarValue>, _doc_id| match predicate {
-                FilterPredicate::Eq {
-                    field: DemoFilterField::Kind,
-                    value: ScalarValue::Str(kind),
-                } => kind == "command",
-                _ => false,
-            },
-        ))
-        .with_enricher(
-            CatalogHitEnricher::new(&catalog).with_first_field_evidence("materialized_projection"),
-        ),
+    let materialized = LeitSource::new(
+        &index,
+        CatalogSubjectMapper::new(&catalog),
+        SearchScorer::bm25(),
+    )
+    .with_filter_lowerer(StructuredFilterLowerer::new(
+        |predicate: &FilterPredicate<DemoFilterField, ScalarValue>, _doc_id| match predicate {
+            FilterPredicate::Eq {
+                field: DemoFilterField::Kind,
+                value: ScalarValue::Str(kind),
+            } => kind == "command",
+            _ => false,
+        },
+    ))
+    .with_enricher(
+        CatalogHitEnricher::new(&catalog).with_first_field_evidence("materialized_projection"),
     );
     let virtual_workset = VisibleWorksetSource;
     let sources = [
-        ("leit.materialized", &materialized as _),
-        ("visible.workset", &virtual_workset as _),
+        RouteSource::new(
+            "leit.materialized",
+            RouteStage::Materialized,
+            &materialized as _,
+        ),
+        RouteSource::new(
+            "visible.workset",
+            RouteStage::Virtual,
+            &virtual_workset as _,
+        ),
     ];
-    let router = RetrievalRouter::new();
-    let plan = RoutePlan::standard();
     let query = PortolanQuery::<(), FilterExpr<DemoFilterField>>::structured(
         FilterExpr::from_predicate(FilterPredicate::Eq {
             field: DemoFilterField::Kind,
@@ -383,9 +313,13 @@ fn main() {
                 id: "entity.light.key",
                 label: "Key Light",
             },
+            VisibleEntity {
+                id: "entity.camera.overhead",
+                label: "Overhead Camera",
+            },
         ],
     });
-    let mut sink = CandidateBuffer::<DemoSubject, StandardAffordance, DemoEvidence>::new();
+    let request = RouteRequest::new(&query, &context).with_budget(budget);
 
     println!("Portolan virtual workset example");
     println!();
@@ -398,10 +332,14 @@ fn main() {
     println!("2. Route one query across materialized and virtual sources");
     println!("   - filter: kind = entity");
     println!(
-        "   - stage order: {} -> {} -> {}",
-        stage_label(plan.stages()[0]),
-        stage_label(plan.stages()[1]),
-        stage_label(plan.stages()[2])
+        "   - stage order: {}",
+        request
+            .plan
+            .stages()
+            .iter()
+            .map(|stage| stage_label(*stage))
+            .collect::<Vec<_>>()
+            .join(" -> ")
     );
     println!(
         "   - virtual budget: {} expansions",
@@ -413,27 +351,32 @@ fn main() {
     }
     println!();
 
-    let trace = router.retrieve_traced(plan, &sources, &query, &context, budget, &mut sink);
+    let outcome = RetrievalRouter::new().route(&request, &sources, &NoopHitVerifier);
 
-    println!("3. Results for {:?}", query.raw);
-    println!(
-        "   visited {} stages across {} sources",
-        trace.stages_visited, trace.sources_visited
-    );
-    println!("   trace:");
-    for visit in &trace.visits {
+    println!("3. Report");
+    for record in &outcome.report.sources {
         println!(
-            "     - stage={} source={}",
-            stage_label(visit.stage),
-            visit.source
+            "   - {} ({}) {:?}: offered={} admitted={}",
+            record.id,
+            stage_label(record.stage),
+            record.status,
+            record.counts.offered,
+            record.counts.admitted
         );
+        for diagnostic in &record.diagnostics {
+            println!("     diagnostic: {diagnostic:?}");
+        }
     }
-    for (index, hit) in sink.as_slice().iter().enumerate() {
+    println!();
+    println!("4. Results for {:?}", query.raw);
+    for (index, routed) in outcome.hits.iter().enumerate() {
+        let hit = &routed.hit;
         println!(
-            "   {}. {} | score={:.3} | origin={}",
+            "   {}. {} | score={:.3} | source={} | origin={}",
             index + 1,
             subject_label(&hit.subject),
             hit.score.as_f32(),
+            routed.source,
             origin_label(hit.origin)
         );
         println!(

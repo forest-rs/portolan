@@ -48,8 +48,11 @@
 //! - optionally construct one [`FilterExpr`] for structured retrieval
 //! - construct a [`PortolanQuery`]
 //! - package one host-defined [`RetrievalContext`]
-//! - run sources through a [`RetrievalRouter`]
-//! - receive typed [`PortolanHit`] values with [`Evidence`] and [`Affordance`]
+//! - register each source as a [`RouteSource`] with an id and a [`RouteStage`]
+//! - run one [`RouteRequest`] through [`RetrievalRouter::route`]
+//! - receive [`RoutedHit`] values, each carrying a typed [`PortolanHit`] with
+//!   [`Evidence`] and [`Affordance`] plus the source that produced it, and a
+//!   [`RouteReport`] that explains what every source did
 //!
 //! For progressive or revisable retrieval, Portolan also exposes a live query
 //! path:
@@ -64,12 +67,48 @@
 //! - `examples/virtual_workset`
 //!
 //! ```
-//! use portolan::{PortolanQuery, RetrievalContext, RetrievalRouter, RoutePlan};
+//! use portolan::{
+//!     CandidateSink, NoopHitVerifier, PortolanHit, PortolanQuery, RetrievalBudget,
+//!     RetrievalContext, RetrievalOrigin, RetrievalRouter, RetrievalSource, RouteRequest,
+//!     RouteSource, RouteStage, Score,
+//! };
 //!
-//! let _query = PortolanQuery::<(), ()>::text("camera");
-//! let _context = RetrievalContext::with_host("palette");
-//! let _router = RetrievalRouter::new();
-//! let _plan = RoutePlan::standard();
+//! #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+//! struct Object(&'static str);
+//!
+//! struct VisibleObjects;
+//!
+//! impl RetrievalSource<Object> for VisibleObjects {
+//!     fn retrieve_into(
+//!         &self,
+//!         query: &PortolanQuery,
+//!         _context: &RetrievalContext,
+//!         _budget: RetrievalBudget,
+//!         out: &mut dyn CandidateSink<Object>,
+//!     ) {
+//!         if "camera.main".contains(query.raw.as_str()) {
+//!             out.push(PortolanHit::new(
+//!                 Object("camera.main"),
+//!                 Score::new(0.6),
+//!                 RetrievalOrigin::VisibleWorkset,
+//!             ));
+//!         }
+//!     }
+//! }
+//!
+//! let query = PortolanQuery::text("camera");
+//! let context = RetrievalContext::default();
+//! let sources = [RouteSource::new("visible", RouteStage::Contextual, &VisibleObjects)];
+//!
+//! let outcome = RetrievalRouter::new().route(
+//!     &RouteRequest::new(&query, &context),
+//!     &sources,
+//!     &NoopHitVerifier,
+//! );
+//!
+//! assert_eq!(outcome.hits.len(), 1);
+//! assert_eq!(outcome.hits[0].source, "visible");
+//! assert_eq!(outcome.report.sources[0].counts.offered, 1);
 //! ```
 
 #![no_std]
@@ -91,14 +130,6 @@ pub mod core {
 /// callers that want one common filter shape across several source kinds.
 pub mod filter {
     pub use portolan_filter::*;
-}
-
-/// Observation and trace records.
-///
-/// This module exposes the `portolan_observe` crate for callers that want full
-/// access to retrieval trace types such as [`RetrievalTrace`].
-pub mod observe {
-    pub use portolan_observe::*;
 }
 
 /// Live query sessions and incremental updates.
@@ -172,11 +203,14 @@ pub use portolan_live::{
     SourcePatchOp, SourceSearchEvent, SourceState, StagedLiveSource, StagedSnapshotSource,
     StatusUpdate,
 };
-pub use portolan_observe::{RetrievalTrace, StopReason};
 pub use portolan_query::{ParsedQuery, PortolanQuery};
 pub use portolan_route::{
-    HitVerifier, HitVerifierExt, NoopHitVerifier, ReconciliationPolicy, RetrievalRouter, RoutePlan,
-    RoutePolicy, RouteStage, RouteStats, StagedRetrievalSource, SubjectVerifier,
-    VerificationOutcome, subject_verifier,
+    DecisionKind, HitCounts, HitDecision, HitVerifier, HitVerifierExt, InvalidRoutePlan,
+    NoopHitVerifier, ReconciliationPolicy, RetrievalRouter, RouteExplain, RouteOutcome, RoutePlan,
+    RoutePolicy, RouteReport, RouteRequest, RouteSource, RouteStage, RoutedHit, SourceIndex,
+    SourceRecord, SourceStatus, StageRecord, StopReason, SubjectVerifier, VerificationOutcome,
+    subject_verifier,
 };
-pub use portolan_source::{CandidateBuffer, CandidateSink, RetrievalSource};
+pub use portolan_source::{
+    BudgetLimit, CandidateBuffer, CandidateSink, RetrievalSource, SourceDiagnostic,
+};
