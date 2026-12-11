@@ -26,6 +26,11 @@ in the coordinated event stream and stops observing that source after the
 terminal status is emitted. It does not prove that source-side work truly
 halted.
 
+When a source breaks the live protocol (for example a stale revision, an
+unknown result id, or an update its declared capabilities do not allow), the
+coordinator marks it `Failed` and names the broken rule as a typed
+`ProtocolViolation` on that status event.
+
 A terminal status never retracts a source's earlier results. When a source
 fails, including when the coordinator fails it for breaking the live protocol,
 the coordinator sends no removals for what it already delivered. Surfaces that
