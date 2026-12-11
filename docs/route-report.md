@@ -1,6 +1,6 @@
 # Route requests and reports
 
-Status: proposed, to be implemented in the same PR.
+Status: implemented.
 
 ## Goal
 
