@@ -156,7 +156,12 @@ impl SessionResultId {
 /// disallowed event kinds are rejected by [`LiveCoordinatorSession`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SourceCapabilities {
-    /// Whether the source may emit results in several rounds.
+    /// Whether the source may insert results across several patches.
+    ///
+    /// When this is `false`, the coordinator rejects any patch that inserts
+    /// results after an earlier patch already did. Replacements, removals, and
+    /// moves are governed by [`Self::revises_results`] and
+    /// [`Self::retracts_results`] instead.
     pub streams_partial_results: bool,
     /// Whether the source may replace earlier results.
     pub revises_results: bool,
@@ -928,6 +933,7 @@ struct SourceProtocolState<S: SubjectRef, Detail> {
     announced_started: bool,
     terminal: bool,
     last_revision: Option<Revision>,
+    delivered_results: bool,
     known_results: Vec<KnownResult<S>>,
     pending_status: Option<StatusUpdate<Detail>>,
 }
@@ -939,6 +945,7 @@ impl<S: SubjectRef, Detail> SourceProtocolState<S, Detail> {
             announced_started: false,
             terminal: false,
             last_revision: None,
+            delivered_results: false,
             known_results: Vec::new(),
             pending_status: None,
         }
@@ -1331,6 +1338,16 @@ fn validate_source_event<S: SubjectRef, A, E, Progress, Detail>(
                 return Err(());
             }
 
+            let inserts_results = ops
+                .iter()
+                .any(|op| matches!(op, SourcePatchOp::Insert { .. }));
+            if inserts_results {
+                if state.delivered_results && !capabilities.streams_partial_results {
+                    return Err(());
+                }
+                state.delivered_results = true;
+            }
+
             for op in ops {
                 match op {
                     SourcePatchOp::Insert { result } => {
@@ -1556,6 +1573,12 @@ mod tests {
     struct ProgressWithoutCapabilitySource;
 
     struct ProgressWithoutCapabilitySession {
+        session_id: QuerySessionId,
+    }
+
+    struct RepeatedInsertWithoutStreamingSource;
+
+    struct RepeatedInsertWithoutStreamingSession {
         session_id: QuerySessionId,
     }
 
@@ -2151,6 +2174,69 @@ mod tests {
         }
     }
 
+    impl LiveSession<DemoSubject> for RepeatedInsertWithoutStreamingSession {
+        fn capabilities(&self) -> SourceCapabilities {
+            SourceCapabilities {
+                streams_partial_results: false,
+                revises_results: false,
+                retracts_results: false,
+                reports_progress: false,
+                can_cancel: true,
+            }
+        }
+
+        fn poll_events_into(
+            &mut self,
+            out: &mut dyn super::SourceEventSink<DemoSubject>,
+        ) -> super::PollOutcome {
+            out.push(SourceSearchEvent::Begin {
+                session_id: self.session_id,
+                revision: Revision::new(0),
+                capabilities: self.capabilities(),
+            });
+            for (revision, (id, subject)) in [(0, "camera.main"), (1, "camera.debug")]
+                .into_iter()
+                .enumerate()
+            {
+                out.push(SourceSearchEvent::ApplyPatch {
+                    session_id: self.session_id,
+                    revision: Revision::new(u64::try_from(revision).expect("small revision") + 1),
+                    ops: vec![SourcePatchOp::Insert {
+                        result: SourceResult::new(
+                            LocalResultId::new(id),
+                            PortolanHit::new(
+                                DemoSubject(subject),
+                                Score::new(1.0),
+                                RetrievalOrigin::VirtualScan,
+                            ),
+                        ),
+                    }],
+                });
+            }
+            super::PollOutcome::with_event_count(3, true)
+        }
+
+        fn cancel(&mut self) {}
+    }
+
+    impl LiveSource<DemoSubject> for RepeatedInsertWithoutStreamingSource {
+        fn begin_session(
+            &self,
+            session_id: QuerySessionId,
+            _query: PortolanQuery,
+            _context: RetrievalContext,
+            _budget: portolan_core::RetrievalBudget,
+        ) -> Box<dyn LiveSession<DemoSubject> + 'static> {
+            Box::new(RepeatedInsertWithoutStreamingSession { session_id })
+        }
+    }
+
+    impl StagedLiveSource<DemoSubject> for RepeatedInsertWithoutStreamingSource {
+        fn stage(&self) -> RouteStage {
+            RouteStage::Virtual
+        }
+    }
+
     impl LiveSession<DemoSubject> for SubjectChangingReplaceSession {
         fn capabilities(&self) -> SourceCapabilities {
             SourceCapabilities {
@@ -2727,6 +2813,43 @@ mod tests {
         ));
         assert!(matches!(
             &events[2],
+            SearchEvent::StatusChanged { source, status, .. }
+                if *source == "virtual" && status.state == SourceState::Failed
+        ));
+    }
+
+    #[test]
+    fn coordinator_fails_source_when_second_insert_patch_violates_capabilities() {
+        let malformed = RepeatedInsertWithoutStreamingSource;
+        let sources = [("virtual", &malformed as &dyn StagedLiveSource<DemoSubject>)];
+        let coordinator = LiveCoordinator::new();
+        let mut session = coordinator.begin_session(
+            RoutePlan::standard(),
+            &sources,
+            PortolanQuery::<(), ()>::text("camera"),
+            RetrievalContext::default(),
+            portolan_core::RetrievalBudget::interactive_default(),
+        );
+        let mut buffer = SearchEventBuffer::new();
+
+        let poll = session.poll_events_into(&mut buffer);
+        assert!(poll.terminal, "malformed source should end the session");
+
+        let events = buffer.take();
+        assert!(matches!(
+            &events[1],
+            SearchEvent::SourceStarted { source, .. } if *source == "virtual"
+        ));
+        assert!(
+            matches!(
+                &events[2],
+                SearchEvent::ApplyPatch { source, ops, .. }
+                    if *source == "virtual" && ops.len() == 1
+            ),
+            "the first inserting patch is within the declared capabilities"
+        );
+        assert!(matches!(
+            &events[3],
             SearchEvent::StatusChanged { source, status, .. }
                 if *source == "virtual" && status.state == SourceState::Failed
         ));
