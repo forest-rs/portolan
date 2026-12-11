@@ -7,15 +7,28 @@ sources. It executes sources in explicit stages so Portolan can stay budgeted
 and incremental without forcing async into the first slice.
 
 This is the main entry point once a host has more than one retrieval source.
-Most surfaces should feel like “query plus context plus staged sources in,
-typed hits plus trace out.”
+Most surfaces should feel like “a request and staged sources in, typed hits
+and a report out.”
+
+Each source is registered as a `RouteSource` with a host-chosen id and the
+stage it runs in, so one source type can be used in different stages by
+different routes. `RetrievalRouter::route` takes a `RouteRequest` (query,
+context, budget, plan, policy, and how much to explain) and returns a
+`RouteOutcome`:
+
+- `hits`, in admission order, each tagged with its source id, source index,
+  and stage. Admission order is not a ranking.
+- `report`, a `RouteReport` that accounts for every offered candidate by source
+  and by stage, carries the diagnostics each source reported about itself, and
+  says why routing stopped early, if it did. With `RouteExplain::Decisions` it
+  also lists each rejected, suppressed, or replacing hit by subject.
 
 Route policy stays explicit. Callers choose whether to exhaust the full plan,
 stop early after enough retained hits, and reconcile same-subject hits across
 sources by retaining all of them, keeping the first, or keeping the best score.
 
-Callers may also provide a verifier that finalizes routed hits against host
-truth before they reach the caller sink.
+Callers also provide a verifier that finalizes routed hits against host truth
+before they are admitted; `NoopHitVerifier` retains everything.
 
 For common host checks, `subject_verifier(...)` lets callers verify by subject
 identity and explicit retrieval context without mutating the full hit. Verifier

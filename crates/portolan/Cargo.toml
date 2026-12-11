@@ -17,7 +17,6 @@ std = [
     "portolan_core/std",
     "portolan_filter/std",
     "portolan_live/std",
-    "portolan_observe/std",
     "portolan_query/std",
     "portolan_route/std",
     "portolan_source/std",
@@ -35,7 +34,6 @@ portolan_filter = { workspace = true }
 portolan_ingest = { optional = true, workspace = true }
 portolan_leit = { optional = true, workspace = true }
 portolan_live = { workspace = true }
-portolan_observe = { workspace = true }
 portolan_query = { workspace = true }
 portolan_route = { workspace = true }
 portolan_schema = { optional = true, workspace = true }

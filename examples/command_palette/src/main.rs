@@ -12,11 +12,11 @@ use portolan::ingest::{FieldAlias, build_leit_index};
 use portolan::leit::{CatalogHitEnricher, CatalogSubjectMapper, LeitSource};
 use portolan::schema::{MaterializedField, ProjectSubject, ProjectionCatalog, SubjectProjection};
 use portolan::{
-    Affordance, AffordanceResolver, CandidateBuffer, CandidateSink, Evidence, FieldId,
-    HitVerifierExt, ParsedQuery, PortolanHit, PortolanQuery, ReconciliationPolicy, RetrievalBudget,
-    RetrievalContext, RetrievalOrigin, RetrievalRouter, RetrievalSource, RetrievalTrace, RoutePlan,
-    RoutePolicy, RouteStage, Score, StagedRetrievalSource, StandardAffordance, StopReason,
-    subject_verifier,
+    Affordance, AffordanceResolver, CandidateSink, DecisionKind, Evidence, FieldId, HitVerifierExt,
+    ParsedQuery, PortolanHit, PortolanQuery, ReconciliationPolicy, RetrievalBudget,
+    RetrievalContext, RetrievalOrigin, RetrievalRouter, RetrievalSource, RouteExplain, RoutePlan,
+    RoutePolicy, RouteReport, RouteRequest, RouteSource, RouteStage, RoutedHit, Score,
+    StandardAffordance, StopReason, subject_verifier,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -80,7 +80,9 @@ struct PaletteHost {
 
 type PaletteContext = RetrievalContext<PaletteHost>;
 type PaletteEvidence = &'static str;
-type PaletteSourceRef<'a> = &'a dyn StagedRetrievalSource<
+type PaletteRouteSource<'a> = RouteSource<
+    'a,
+    &'static str,
     PaletteSubject,
     (),
     (),
@@ -88,7 +90,6 @@ type PaletteSourceRef<'a> = &'a dyn StagedRetrievalSource<
     StandardAffordance,
     PaletteEvidence,
 >;
-type LabeledPaletteSource<'a> = (&'a str, PaletteSourceRef<'a>);
 #[derive(Clone, Debug)]
 struct PaletteAction {
     label: &'static str,
@@ -101,6 +102,7 @@ struct PaletteItem {
     subtitle: String,
     actions: Vec<PaletteAction>,
     score: Score,
+    source: &'static str,
     origin: RetrievalOrigin,
     evidence: Vec<Evidence<PaletteEvidence>>,
 }
@@ -108,7 +110,7 @@ struct PaletteItem {
 #[derive(Clone, Debug)]
 struct PaletteResponse {
     items: Vec<PaletteItem>,
-    trace: RetrievalTrace<RouteStage>,
+    report: RouteReport<&'static str, PaletteSubject>,
 }
 
 struct PaletteResolver;
@@ -230,14 +232,6 @@ impl RetrievalSource<PaletteSubject, (), (), PaletteHost, StandardAffordance, Pa
     }
 }
 
-impl StagedRetrievalSource<PaletteSubject, (), (), PaletteHost, StandardAffordance, PaletteEvidence>
-    for RecentSource
-{
-    fn stage(&self) -> RouteStage {
-        RouteStage::Contextual
-    }
-}
-
 struct VisibleObjectSource;
 
 impl RetrievalSource<PaletteSubject, (), (), PaletteHost, StandardAffordance, PaletteEvidence>
@@ -290,67 +284,19 @@ impl RetrievalSource<PaletteSubject, (), (), PaletteHost, StandardAffordance, Pa
     }
 }
 
-impl StagedRetrievalSource<PaletteSubject, (), (), PaletteHost, StandardAffordance, PaletteEvidence>
-    for VisibleObjectSource
-{
-    fn stage(&self) -> RouteStage {
-        RouteStage::Virtual
-    }
-}
-
-struct MaterializedSource<Inner> {
-    inner: Inner,
-}
-
-impl<Inner> MaterializedSource<Inner> {
-    fn new(inner: Inner) -> Self {
-        Self { inner }
-    }
-}
-
-impl<Inner>
-    RetrievalSource<PaletteSubject, (), (), PaletteHost, StandardAffordance, PaletteEvidence>
-    for MaterializedSource<Inner>
-where
-    Inner:
-        RetrievalSource<PaletteSubject, (), (), PaletteHost, StandardAffordance, PaletteEvidence>,
-{
-    fn retrieve_into(
-        &self,
-        query: &PortolanQuery,
-        context: &PaletteContext,
-        budget: RetrievalBudget,
-        out: &mut dyn CandidateSink<PaletteSubject, StandardAffordance, PaletteEvidence>,
-    ) {
-        self.inner.retrieve_into(query, context, budget, out);
-    }
-}
-
-impl<Inner>
-    StagedRetrievalSource<PaletteSubject, (), (), PaletteHost, StandardAffordance, PaletteEvidence>
-    for MaterializedSource<Inner>
-where
-    Inner:
-        RetrievalSource<PaletteSubject, (), (), PaletteHost, StandardAffordance, PaletteEvidence>,
-{
-    fn stage(&self) -> RouteStage {
-        RouteStage::Materialized
-    }
-}
-
 struct CommandPalette<'a> {
     router: RetrievalRouter,
     plan: RoutePlan,
     budget: RetrievalBudget,
     policy: RoutePolicy,
-    sources: [LabeledPaletteSource<'a>; 3],
+    sources: [PaletteRouteSource<'a>; 3],
     catalog: &'a ProjectionCatalog<PaletteSubject, StandardAffordance, CommandMetadata>,
     resolver: PaletteResolver,
 }
 
 impl<'a> CommandPalette<'a> {
     fn new(
-        sources: [LabeledPaletteSource<'a>; 3],
+        sources: [PaletteRouteSource<'a>; 3],
         catalog: &'a ProjectionCatalog<PaletteSubject, StandardAffordance, CommandMetadata>,
     ) -> Self {
         Self {
@@ -375,8 +321,6 @@ impl<'a> CommandPalette<'a> {
 
     fn search(&self, input: &str, context: &PaletteContext) -> PaletteResponse {
         let query = PortolanQuery::<(), ()>::text(input);
-        let mut hits =
-            CandidateBuffer::<PaletteSubject, StandardAffordance, PaletteEvidence>::new();
         let verifier =
             subject_verifier(
                 |subject: &PaletteSubject, _context: &PaletteContext| match subject {
@@ -412,30 +356,30 @@ impl<'a> CommandPalette<'a> {
                     }
                 },
             );
-        let trace = self.router.retrieve_traced_verified_with_policy(
-            self.plan,
-            self.policy,
-            &self.sources,
-            &query,
-            context,
-            self.budget,
-            &verifier,
-            &mut hits,
-        );
-        let items = hits
-            .into_hits()
+        let request = RouteRequest::new(&query, context)
+            .with_plan(self.plan)
+            .with_budget(self.budget)
+            .with_policy(self.policy)
+            .with_explain(RouteExplain::Decisions);
+        let outcome = self.router.route(&request, &self.sources, &verifier);
+        let items = outcome
+            .hits
             .into_iter()
-            .map(|hit| self.render_item(hit, context))
+            .map(|routed| self.render_item(routed, context))
             .collect();
 
-        PaletteResponse { items, trace }
+        PaletteResponse {
+            items,
+            report: outcome.report,
+        }
     }
 
     fn render_item(
         &self,
-        hit: PortolanHit<PaletteSubject, StandardAffordance, PaletteEvidence>,
+        routed: RoutedHit<&'static str, PaletteSubject, StandardAffordance, PaletteEvidence>,
         context: &PaletteContext,
     ) -> PaletteItem {
+        let hit = routed.hit;
         let (title, subtitle) = self.subject_text(&hit.subject, context);
         let actions = hit
             .affordances
@@ -448,6 +392,7 @@ impl<'a> CommandPalette<'a> {
             subtitle,
             actions,
             score: hit.score,
+            source: routed.source,
             origin: hit.origin,
             evidence: hit.evidence,
         }
@@ -571,23 +516,25 @@ fn main() {
         ],
     )
     .expect("palette commands should materialize into a Leit index");
-    let materialized = MaterializedSource::new(
-        LeitSource::new(
-            &index,
-            CatalogSubjectMapper::new(&catalog),
-            SearchScorer::bm25(),
-        )
-        .with_enricher(
-            CatalogHitEnricher::new(&catalog).with_first_field_evidence("command_projection"),
-        ),
+    let materialized = LeitSource::new(
+        &index,
+        CatalogSubjectMapper::new(&catalog),
+        SearchScorer::bm25(),
+    )
+    .with_enricher(
+        CatalogHitEnricher::new(&catalog).with_first_field_evidence("command_projection"),
     );
     let recent = RecentSource;
     let visible_objects = VisibleObjectSource;
     let palette = CommandPalette::new(
         [
-            ("palette.commands", &materialized),
-            ("palette.recent", &recent),
-            ("palette.visible_objects", &visible_objects),
+            RouteSource::new("palette.commands", RouteStage::Materialized, &materialized),
+            RouteSource::new("palette.recent", RouteStage::Contextual, &recent),
+            RouteSource::new(
+                "palette.visible_objects",
+                RouteStage::Virtual,
+                &visible_objects,
+            ),
         ],
         &catalog,
     );
@@ -645,10 +592,13 @@ fn main() {
     println!("1. Build a host-facing API on top of Portolan");
     println!("   command_palette.search(\"camera\", &context) -> PaletteResponse");
     println!(
-        "   stages: {} -> {} -> {}",
-        stage_label(RoutePlan::standard().stages()[0]),
-        stage_label(RoutePlan::standard().stages()[1]),
-        stage_label(RoutePlan::standard().stages()[2])
+        "   stages: {}",
+        RoutePlan::standard()
+            .stages()
+            .iter()
+            .map(|stage| stage_label(*stage))
+            .collect::<Vec<_>>()
+            .join(" -> ")
     );
     println!("   stop policy: stop after 3 total hits");
     println!("   reconciliation policy: keep first hit per subject");
@@ -661,76 +611,64 @@ fn main() {
     println!("   host truth:");
     println!("     - valid recent ids: recent.camera_panel");
     println!("     - stale cached recent ids will be rejected before rendering");
-    println!(
-        "   visited {} stages across {} sources",
-        response.trace.stages_visited, response.trace.sources_visited
-    );
-    println!("   trace:");
-    for visit in &response.trace.visits {
+    println!("   sources:");
+    for record in &response.report.sources {
         println!(
-            "     - stage={} source={}",
-            stage_label(visit.stage),
-            visit.source
+            "     - {} ({}) {:?}: offered={} admitted={} rejected={} suppressed={} replacing={}",
+            record.id,
+            stage_label(record.stage),
+            record.status,
+            record.counts.offered,
+            record.counts.admitted,
+            record.counts.rejected,
+            record.counts.suppressed,
+            record.counts.replacing
         );
+        for diagnostic in &record.diagnostics {
+            println!("       diagnostic: {diagnostic:?}");
+        }
     }
-    println!("   stage summary:");
-    for stage in &response.trace.stages {
-        println!(
-            "     - stage={} sources={} hits={} duplicates_suppressed={} hits_replaced={} hits_rejected={}",
-            stage_label(stage.stage),
-            stage.sources_visited,
-            stage.hits_emitted,
-            stage.duplicates_suppressed,
-            stage.hits_replaced,
-            stage.hits_rejected
-        );
+    if !response.report.decisions.is_empty() {
+        println!("   decisions:");
+        for decision in &response.report.decisions {
+            let source = response.report.sources[decision.source.get()].id;
+            let what = match decision.kind {
+                DecisionKind::Rejected => String::from("rejected by verification"),
+                DecisionKind::Suppressed { kept } => format!(
+                    "suppressed; already kept from {}",
+                    response.report.sources[kept.get()].id
+                ),
+                DecisionKind::Replacing { displaced } => format!(
+                    "replaced the hit from {}",
+                    response.report.sources[displaced.get()].id
+                ),
+            };
+            println!("     - {:?} from {source}: {what}", decision.subject);
+        }
     }
-    if response.trace.duplicates_suppressed > 0 {
-        println!(
-            "   duplicates suppressed: {}",
-            response.trace.duplicates_suppressed
-        );
-    }
-    if response.trace.hits_rejected > 0 {
-        println!(
-            "   hits rejected by verification: {}",
-            response.trace.hits_rejected
-        );
-    }
-    if response.trace.hits_replaced > 0 {
-        println!(
-            "   hits replaced during reconciliation: {}",
-            response.trace.hits_replaced
-        );
-    }
-    if let Some(stop_reason) = &response.trace.stop_reason {
-        match stop_reason {
-            StopReason::StageHitLimitReached {
-                stage,
-                hits_emitted,
-            } => println!(
-                "   stopped early: stage {} reached {} hits",
-                stage_label(*stage),
-                hits_emitted
+    if let Some(stop) = response.report.stop {
+        match stop {
+            StopReason::StageHitLimit { stage, admitted } => println!(
+                "   stopped early: stage {} admitted {} hits",
+                stage_label(stage),
+                admitted
             ),
-            StopReason::TotalHitLimitReached {
-                stage,
-                hits_emitted,
-            } => println!(
-                "   stopped early: total hit limit reached in {} at {} hits",
-                stage_label(*stage),
-                hits_emitted
+            StopReason::TotalHitLimit { stage, admitted } => println!(
+                "   stopped early: total hit limit reached after {} at {} hits",
+                stage_label(stage),
+                admitted
             ),
         }
     }
 
     for (index, item) in response.items.iter().enumerate() {
         println!(
-            "   {}. {} | {} | score={:.3} | origin={}",
+            "   {}. {} | {} | score={:.3} | source={} | origin={}",
             index + 1,
             item.title,
             item.subtitle,
             item.score.as_f32(),
+            item.source,
             origin_label(item.origin)
         );
         if !item.actions.is_empty() {
@@ -756,10 +694,10 @@ mod tests {
 
     fn empty_palette() -> CommandPalette<'static> {
         let catalog = Box::leak(Box::new(ProjectionCatalog::new()));
-        let sources: [LabeledPaletteSource<'static>; 3] = [
-            ("palette.commands", &NoopSource),
-            ("palette.recent", &NoopSource),
-            ("palette.visible_objects", &NoopSource),
+        let sources: [PaletteRouteSource<'static>; 3] = [
+            RouteSource::new("palette.commands", RouteStage::Materialized, &NoopSource),
+            RouteSource::new("palette.recent", RouteStage::Contextual, &NoopSource),
+            RouteSource::new("palette.visible_objects", RouteStage::Virtual, &NoopSource),
         ];
 
         CommandPalette::new(sources, catalog)
@@ -777,21 +715,6 @@ mod tests {
             _budget: RetrievalBudget,
             _out: &mut dyn CandidateSink<PaletteSubject, StandardAffordance, PaletteEvidence>,
         ) {
-        }
-    }
-
-    impl
-        StagedRetrievalSource<
-            PaletteSubject,
-            (),
-            (),
-            PaletteHost,
-            StandardAffordance,
-            PaletteEvidence,
-        > for NoopSource
-    {
-        fn stage(&self) -> RouteStage {
-            RouteStage::Materialized
         }
     }
 
@@ -857,7 +780,7 @@ mod tests {
             ],
         )
         .expect("test commands should materialize");
-        let materialized = Box::leak(Box::new(MaterializedSource::new(
+        let materialized = Box::leak(Box::new(
             LeitSource::new(
                 &index,
                 CatalogSubjectMapper::new(catalog),
@@ -866,14 +789,18 @@ mod tests {
             .with_enricher(
                 CatalogHitEnricher::new(catalog).with_first_field_evidence("command_projection"),
             ),
-        )));
+        ));
         let recent = Box::leak(Box::new(RecentSource));
         let visible_objects = Box::leak(Box::new(VisibleObjectSource));
         let palette = CommandPalette::new(
             [
-                ("palette.commands", materialized),
-                ("palette.recent", recent),
-                ("palette.visible_objects", visible_objects),
+                RouteSource::new("palette.commands", RouteStage::Materialized, materialized),
+                RouteSource::new("palette.recent", RouteStage::Contextual, recent),
+                RouteSource::new(
+                    "palette.visible_objects",
+                    RouteStage::Virtual,
+                    visible_objects,
+                ),
             ],
             catalog,
         );
@@ -903,7 +830,16 @@ mod tests {
 
         let response = palette.search("camera", &context);
 
-        assert_eq!(response.trace.hits_rejected, 1);
+        assert_eq!(response.report.totals.rejected, 1);
+        assert_eq!(
+            response.report.decisions,
+            [portolan::HitDecision {
+                source: portolan::SourceIndex::new(1),
+                subject: PaletteSubject::Recent("recent.stale_camera_cache"),
+                kind: DecisionKind::Rejected,
+            }],
+            "the report names the stale subject and the source that offered it"
+        );
         assert!(
             response
                 .items
