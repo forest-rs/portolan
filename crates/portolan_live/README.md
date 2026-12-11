@@ -26,6 +26,12 @@ in the coordinated event stream and stops observing that source after the
 terminal status is emitted. It does not prove that source-side work truly
 halted.
 
+A terminal status never retracts a source's earlier results. When a source
+fails, including when the coordinator fails it for breaking the live protocol,
+the coordinator sends no removals for what it already delivered. Surfaces that
+must not show results from a failed or stale source should drop that source's
+results when they see that status.
+
 `SnapshotLiveSource` is the bridge for existing one-shot sources. In this first
 slice, it wraps cloneable `'static` sources and lifts them into one-shot live
 sessions. Successful runs emit `Begin`, `ApplyPatch`, and terminal

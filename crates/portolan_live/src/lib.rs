@@ -614,6 +614,13 @@ pub enum SearchEvent<
         progress: Progress,
     },
     /// Coordinator-level lifecycle change for one source.
+    ///
+    /// A terminal status does not retract the source's earlier results: the
+    /// coordinator emits no [`SessionPatchOp::Remove`] operations for them,
+    /// even when the status is [`SourceState::Failed`] because the source
+    /// broke the live protocol. Surfaces that must not show results from a
+    /// failed or stale source should drop that source's results when they see
+    /// such a status.
     StatusChanged {
         /// Query session id.
         session_id: QuerySessionId,
