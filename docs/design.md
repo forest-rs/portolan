@@ -79,11 +79,19 @@ lexical indexing, canonical world state, or host action execution.
     context. Each source is registered with a host-chosen id and the stage it
     runs in.
 - `route report`
-  - The structured account of one route: per source, whether it ran and what
-    it offered, what was admitted, invalidated, rejected, suppressed, or
-    replacing, and the
-    diagnostics it reported; per stage, the same counts; and why routing
-    stopped. Optionally, the individual decisions behind those counts.
+  - The structured account of one route: per source, whether it ran, what it
+    offered, what was admitted, invalidated, over budget, rejected,
+    suppressed, or replacing, the diagnostics it reported, and how long it
+    took; per stage, the same counts; and why routing stopped. Optionally, the
+    individual decisions behind those counts.
+- `budget`
+  - The limits on one retrieval pass. The router enforces the time budget
+    (for the whole pass, given a clock) and the per-source candidate limit;
+    sources enforce expansion and scan limits and report when they hit them.
+    See [budgets-and-timing.md](budgets-and-timing.md).
+- `clock`
+  - A host-supplied monotonic time source. Portolan never reads ambient time,
+    so timings and the time budget exist only when the host passes a clock.
 - `source diagnostic`
   - A typed statement a source makes about its own retrieval, such as
     declining a filter or exhausting a budget, so that an empty or short result

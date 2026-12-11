@@ -1,6 +1,8 @@
 # Route requests and reports
 
-Status: implemented.
+Status: implemented. Extended by [budgets-and-timing.md](budgets-and-timing.md),
+which renames `SourceStatus::StoppedBeforeStage` to `NotReached` and adds
+`HitCounts::over_budget`, timings and `StopReason::TimeBudget`.
 
 ## Goal
 

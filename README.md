@@ -143,8 +143,8 @@ The smallest useful mental model is:
 - route a `RouteRequest` through them with `RetrievalRouter::route`
 - render the returned hits, each tagged with the source that produced it
 - read the `RouteReport` to see what every source offered, what was
-  admitted, invalidated, rejected, or suppressed, what sources reported about themselves,
-  and why routing stopped
+  admitted, invalidated, over budget, rejected, or suppressed, what sources
+  reported about themselves, how long each took, and why routing stopped
 - resolve selected affordances back into host actions
 
 ## `no_std` and `alloc`
