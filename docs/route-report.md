@@ -177,12 +177,15 @@ pub struct StageRecord {
 
 /// What happened to the candidates offered during part of a pass.
 ///
-/// Invariant: offered == admitted + rejected + suppressed + replacing.
+/// Invariant:
+/// offered == admitted + invalidated + rejected + suppressed + replacing.
 pub struct HitCounts {
     /// Candidates a source pushed.
     pub offered: u32,
     /// Candidates retained under a subject not seen before.
     pub admitted: u32,
+    /// Candidates the source invalidated by a non-partial backend failure.
+    pub invalidated: u32,
     /// Candidates the verifier rejected.
     pub rejected: u32,
     /// Candidates dropped because their subject was already retained.
@@ -203,6 +206,8 @@ pub struct HitDecision<S> {
 }
 
 pub enum DecisionKind {
+    /// The source invalidated the candidate by a non-partial backend failure.
+    Invalidated,
     /// The verifier rejected the candidate.
     Rejected,
     /// The subject was already retained from `kept`.
@@ -235,7 +240,7 @@ pub enum SourceDiagnostic {
     /// The source stopped early because it reached a budget limit.
     BudgetExhausted { limit: BudgetLimit },
     /// The backend failed. `partial` says whether candidates pushed before
-    /// the failure are still valid.
+    /// the failure are still valid. See "Failed sources".
     BackendFailed { reason: &'static str, partial: bool },
 }
 
@@ -250,6 +255,36 @@ pub enum BudgetLimit {
 `SourceDiagnostic` and `BudgetLimit` live in `portolan_source`, next to the
 sink. `CandidateBuffer` collects diagnostics as well as hits, so a source
 called directly, outside the router, reports through the same vocabulary.
+
+### Failed sources
+
+`BackendFailed { partial: false }` means the candidates the source pushed
+before it are invalid. That is only useful if invalid candidates never take
+effect, so the router does not act on a source's offers while the source is
+still running:
+
+- The router stages one source's offers in a reusable buffer until
+  `retrieve_into` returns.
+- `BackendFailed { partial: false }` invalidates the offers staged up to that
+  point. Offers pushed after it stay eligible, so a source that recovers is
+  not penalized for its later results.
+- `BackendFailed { partial: true }` and every other diagnostic leave staged
+  offers eligible.
+- Only eligible offers reach the verifier, reconciliation and stop checks.
+  An invalidated offer cannot displace a hit from a reliable source, cannot
+  suppress a later fallback's hit for the same subject, and cannot count
+  toward a stop limit that would keep a fallback stage from running.
+- Invalidated offers are counted in `HitCounts::invalidated`, separately from
+  verifier rejections, and recorded as `DecisionKind::Invalidated` when
+  decisions are requested. The diagnostic stays on its source's record.
+
+Without staging, a failing source's offers would already have been verified
+and reconciled when the failure arrives, and a reliable hit it displaced
+could not be restored from the finished report.
+
+`CandidateBuffer` applies the same rule: it discards the hits pushed before a
+non-partial failure and counts them in `CandidateBuffer::invalidated`. The
+`CandidateSink::diagnose` contract requires every sink to honor it.
 
 `diagnose` is a required method. A default no-op would let a custom sink drop
 diagnostics silently, which is the failure this design removes. The only sink
@@ -323,6 +358,11 @@ of generics.
   - `report.sources[i]` describes `sources[i]` for visited, out-of-plan and
     stopped-before sources;
   - every `DecisionKind` is produced, with the right indices;
+  - a non-partial failure's offers never reach the verifier, never displace a
+    reliable hit, never trip a stop limit, and are counted as invalidated,
+    with and without a stop limit; a partial failure leaves offers eligible;
+    offers after a failure survive; summary and detailed reports agree on
+    counts and winners;
   - `RoutePlan::from_stages` rejects an empty list and repeated stages;
   - diagnostics pushed by a source land on that source's record.
 - **Integration tests** in `route_and_leit.rs` keep their current behavior

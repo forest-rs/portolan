@@ -80,7 +80,8 @@ lexical indexing, canonical world state, or host action execution.
     runs in.
 - `route report`
   - The structured account of one route: per source, whether it ran and what
-    it offered, what was admitted, rejected, suppressed, or replacing, and the
+    it offered, what was admitted, invalidated, rejected, suppressed, or
+    replacing, and the
     diagnostics it reported; per stage, the same counts; and why routing
     stopped. Optionally, the individual decisions behind those counts.
 - `source diagnostic`

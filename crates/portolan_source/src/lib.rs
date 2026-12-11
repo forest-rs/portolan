@@ -62,6 +62,11 @@ pub enum SourceDiagnostic {
         limit: BudgetLimit,
     },
     /// The source's backend failed.
+    ///
+    /// With `partial: false`, every candidate the source pushed before this
+    /// diagnostic is invalid and sinks must not use it. Candidates pushed
+    /// after this diagnostic are unaffected, so a source that recovers can
+    /// keep producing valid candidates.
     BackendFailed {
         /// Short static description of the failure, chosen by the adapter.
         reason: &'static str,
@@ -83,19 +88,24 @@ pub trait CandidateSink<S: SubjectRef, A = portolan_core::StandardAffordance, E 
     /// Record one fact the source reports about its own execution.
     ///
     /// Implementations must keep or forward diagnostics: dropping them hides
-    /// why a source produced fewer candidates than expected.
+    /// why a source produced fewer candidates than expected. They must also
+    /// honor [`SourceDiagnostic::BackendFailed`] with `partial: false` by not
+    /// using the candidates pushed before it.
     fn diagnose(&mut self, diagnostic: SourceDiagnostic);
 }
 
 /// A simple growable candidate sink backed by a [`Vec`].
 ///
-/// This is the usual collector type for direct source calls and tests. Routers
-/// also emit their final retained hits into a caller-provided sink of this
-/// shape.
+/// This is the usual collector type for direct source calls and tests.
+///
+/// When the source reports [`SourceDiagnostic::BackendFailed`] with
+/// `partial: false`, the buffer discards the hits pushed before it and counts
+/// them in [`Self::invalidated`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CandidateBuffer<S: SubjectRef, A = portolan_core::StandardAffordance, E = ()> {
     hits: Vec<PortolanHit<S, A, E>>,
     diagnostics: Vec<SourceDiagnostic>,
+    invalidated: usize,
 }
 
 impl<S: SubjectRef, A, E> CandidateBuffer<S, A, E> {
@@ -104,6 +114,7 @@ impl<S: SubjectRef, A, E> CandidateBuffer<S, A, E> {
         Self {
             hits: Vec::new(),
             diagnostics: Vec::new(),
+            invalidated: 0,
         }
     }
 
@@ -138,6 +149,13 @@ impl<S: SubjectRef, A, E> CandidateBuffer<S, A, E> {
     pub fn diagnostics(&self) -> &[SourceDiagnostic] {
         &self.diagnostics
     }
+
+    /// Number of hits discarded because the source reported
+    /// [`SourceDiagnostic::BackendFailed`] with `partial: false` after
+    /// pushing them.
+    pub fn invalidated(&self) -> usize {
+        self.invalidated
+    }
 }
 
 impl<S: SubjectRef, A, E> CandidateSink<S, A, E> for CandidateBuffer<S, A, E> {
@@ -146,6 +164,10 @@ impl<S: SubjectRef, A, E> CandidateSink<S, A, E> for CandidateBuffer<S, A, E> {
     }
 
     fn diagnose(&mut self, diagnostic: SourceDiagnostic) {
+        if let SourceDiagnostic::BackendFailed { partial: false, .. } = diagnostic {
+            self.invalidated += self.hits.len();
+            self.hits.clear();
+        }
         self.diagnostics.push(diagnostic);
     }
 }
@@ -197,6 +219,7 @@ mod tests {
         buffer.diagnose(SourceDiagnostic::ScopeIgnored);
 
         assert_eq!(buffer.len(), 1);
+        assert_eq!(buffer.invalidated(), 0);
         assert_eq!(
             buffer.diagnostics(),
             &[
@@ -206,5 +229,51 @@ mod tests {
                 SourceDiagnostic::ScopeIgnored,
             ]
         );
+    }
+
+    fn hit(subject: &'static str) -> PortolanHit<DemoSubject> {
+        PortolanHit::new(
+            DemoSubject(subject),
+            Score::new(1.0),
+            RetrievalOrigin::MaterializedIndex,
+        )
+    }
+
+    #[test]
+    fn candidate_buffer_discards_hits_invalidated_by_a_backend_failure() {
+        let failure = SourceDiagnostic::BackendFailed {
+            reason: "index unavailable",
+            partial: false,
+        };
+        let mut buffer = CandidateBuffer::<DemoSubject>::new();
+        buffer.push(hit("before.1"));
+        buffer.push(hit("before.2"));
+        buffer.diagnose(failure);
+        buffer.push(hit("after"));
+
+        assert_eq!(buffer.invalidated(), 2);
+        assert_eq!(buffer.diagnostics(), &[failure]);
+        assert_eq!(
+            buffer
+                .as_slice()
+                .iter()
+                .map(|hit| hit.subject.0)
+                .collect::<alloc::vec::Vec<_>>(),
+            ["after"],
+            "hits pushed after the failure survive"
+        );
+    }
+
+    #[test]
+    fn candidate_buffer_keeps_hits_through_a_partial_backend_failure() {
+        let mut buffer = CandidateBuffer::<DemoSubject>::new();
+        buffer.push(hit("before"));
+        buffer.diagnose(SourceDiagnostic::BackendFailed {
+            reason: "shard unavailable",
+            partial: true,
+        });
+
+        assert_eq!(buffer.len(), 1);
+        assert_eq!(buffer.invalidated(), 0);
     }
 }

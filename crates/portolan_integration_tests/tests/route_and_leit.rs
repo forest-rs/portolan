@@ -186,7 +186,12 @@ fn route<Filter>(
 /// stage, and in total.
 fn assert_report_balanced(report: &RouteReport<&'static str, DemoSubject>) {
     let balanced = |counts: &HitCounts| {
-        counts.offered == counts.admitted + counts.rejected + counts.suppressed + counts.replacing
+        counts.offered
+            == counts.admitted
+                + counts.invalidated
+                + counts.rejected
+                + counts.suppressed
+                + counts.replacing
     };
     assert!(report.sources.iter().all(|record| balanced(&record.counts)));
     assert!(report.stages.iter().all(|stage| balanced(&stage.counts)));
@@ -333,6 +338,7 @@ fn deduplicates_subjects_across_stages_when_requested() {
         HitCounts {
             offered: 2,
             admitted: 1,
+            invalidated: 0,
             rejected: 0,
             suppressed: 1,
             replacing: 0,
@@ -426,6 +432,7 @@ fn verification_rejects_hits_before_they_pollute_duplicate_tracking() {
         HitCounts {
             offered: 2,
             admitted: 1,
+            invalidated: 0,
             rejected: 1,
             suppressed: 0,
             replacing: 0,
@@ -516,6 +523,7 @@ fn keeps_higher_scoring_subject_when_requested() {
         HitCounts {
             offered: 2,
             admitted: 1,
+            invalidated: 0,
             rejected: 0,
             suppressed: 0,
             replacing: 1,

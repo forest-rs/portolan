@@ -637,13 +637,18 @@ pub struct RoutedHit<SourceId, S: SubjectRef, A = StandardAffordance, E = ()> {
 /// What happened to the candidates offered during part of a routed pass.
 ///
 /// Every offered candidate is counted exactly once in one of the other
-/// fields, so `offered == admitted + rejected + suppressed + replacing`.
+/// fields, so
+/// `offered == admitted + invalidated + rejected + suppressed + replacing`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct HitCounts {
     /// Candidates the source pushed.
     pub offered: u32,
     /// Candidates retained under a subject that was not retained before.
     pub admitted: u32,
+    /// Candidates the source itself invalidated by reporting
+    /// [`SourceDiagnostic::BackendFailed`] with `partial: false` after
+    /// offering them. They never reach verification or reconciliation.
+    pub invalidated: u32,
     /// Candidates the verifier rejected.
     pub rejected: u32,
     /// Candidates dropped because their subject was already retained.
@@ -656,6 +661,7 @@ impl HitCounts {
     fn accumulate(&mut self, other: Self) {
         add(&mut self.offered, other.offered);
         add(&mut self.admitted, other.admitted);
+        add(&mut self.invalidated, other.invalidated);
         add(&mut self.rejected, other.rejected);
         add(&mut self.suppressed, other.suppressed);
         add(&mut self.replacing, other.replacing);
@@ -732,6 +738,10 @@ pub enum StopReason {
 /// What happened to one candidate that was not admitted under a new subject.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DecisionKind {
+    /// The source reported [`SourceDiagnostic::BackendFailed`] with
+    /// `partial: false` after offering the candidate, so the candidate never
+    /// reached verification or reconciliation.
+    Invalidated,
     /// The verifier rejected the candidate.
     Rejected,
     /// The candidate's subject was already retained from the source `kept`.
@@ -814,9 +824,16 @@ impl RetrievalRouter {
     /// Run one routed retrieval pass.
     ///
     /// For each stage in `request.plan`, every source registered in that
-    /// stage runs in slice order. Each candidate it pushes is verified with
-    /// `verifier`, then reconciled under `request.policy`. After each entered
-    /// stage the stop policy is checked.
+    /// stage runs in slice order. A source's candidates are held until its
+    /// `retrieve_into` returns. If the source reports
+    /// [`SourceDiagnostic::BackendFailed`] with `partial: false`, the
+    /// candidates it offered before that diagnostic are invalidated: they are
+    /// counted in [`HitCounts::invalidated`] and never verified, reconciled,
+    /// or counted toward stop limits. Candidates offered after the failure
+    /// remain eligible. The remaining candidates are then verified with
+    /// `verifier` and reconciled under `request.policy`, in the order the
+    /// source offered them. After each entered stage the stop policy is
+    /// checked.
     ///
     /// Pass [`NoopHitVerifier`] when no host-truth check is needed.
     pub fn route<SourceId, S, Scope, Filter, Context, A, E, Verifier>(
@@ -849,6 +866,9 @@ impl RetrievalRouter {
         let mut totals = HitCounts::default();
         let mut decisions = Vec::new();
         let mut stop = None;
+        // One buffer, reused by every source, holds a source's offers until
+        // its retrieval returns.
+        let mut staged = Vec::new();
 
         for &stage in request.plan.stages() {
             let mut stage_counts = HitCounts::default();
@@ -861,28 +881,38 @@ impl RetrievalRouter {
 
                 let record = &mut records[position];
                 record.status = SourceStatus::Visited;
-                let mut sink = RoutingSink {
-                    hits: &mut hits,
+                let source_index = SourceIndex::new(position);
+                let mut counts = HitCounts::default();
+
+                let mut staging = StagingSink {
+                    staged: &mut staged,
                     diagnostics: &mut record.diagnostics,
-                    decisions: match request.explain {
-                        RouteExplain::Summary => None,
-                        RouteExplain::Decisions => Some(&mut decisions),
-                    },
-                    source_id: &source.id,
-                    source_index: SourceIndex::new(position),
-                    stage,
-                    context: request.context,
-                    verifier,
-                    reconciliation: request.policy.reconciliation_policy,
-                    counts: HitCounts::default(),
+                    decisions: decision_log(request.explain, &mut decisions),
+                    source_index,
+                    counts: &mut counts,
                 };
                 source.source.retrieve_into(
                     request.query,
                     request.context,
                     request.budget,
-                    &mut sink,
+                    &mut staging,
                 );
-                let counts = sink.counts;
+
+                let mut admission = Admission {
+                    hits: &mut hits,
+                    decisions: decision_log(request.explain, &mut decisions),
+                    source_id: &source.id,
+                    source_index,
+                    stage,
+                    context: request.context,
+                    verifier,
+                    reconciliation: request.policy.reconciliation_policy,
+                    counts: &mut counts,
+                };
+                for hit in staged.drain(..) {
+                    admission.offer(hit);
+                }
+
                 record.counts = counts;
                 stage_counts.accumulate(counts);
                 add(&mut sources_visited, 1);
@@ -953,13 +983,57 @@ fn stop_reason(
     None
 }
 
+fn decision_log<S>(
+    explain: RouteExplain,
+    decisions: &mut Vec<HitDecision<S>>,
+) -> Option<&mut Vec<HitDecision<S>>> {
+    match explain {
+        RouteExplain::Summary => None,
+        RouteExplain::Decisions => Some(decisions),
+    }
+}
+
 /// Sink handed to one source during a routed pass.
 ///
-/// It verifies and reconciles each candidate against the hits retained so
-/// far, and attributes counts, diagnostics, and decisions to its source.
-struct RoutingSink<'a, SourceId, S: SubjectRef, Context, A, E, Verifier> {
-    hits: &'a mut Vec<RoutedHit<SourceId, S, A, E>>,
+/// It holds the source's offers until the source returns, so that a
+/// [`SourceDiagnostic::BackendFailed`] with `partial: false` can invalidate
+/// the offers before it without any of them having been verified or
+/// admitted.
+struct StagingSink<'a, S: SubjectRef, A, E> {
+    staged: &'a mut Vec<PortolanHit<S, A, E>>,
     diagnostics: &'a mut Vec<SourceDiagnostic>,
+    decisions: Option<&'a mut Vec<HitDecision<S>>>,
+    source_index: SourceIndex,
+    counts: &'a mut HitCounts,
+}
+
+impl<S: SubjectRef, A, E> CandidateSink<S, A, E> for StagingSink<'_, S, A, E> {
+    fn push(&mut self, hit: PortolanHit<S, A, E>) {
+        add(&mut self.counts.offered, 1);
+        self.staged.push(hit);
+    }
+
+    fn diagnose(&mut self, diagnostic: SourceDiagnostic) {
+        if let SourceDiagnostic::BackendFailed { partial: false, .. } = diagnostic {
+            for hit in self.staged.drain(..) {
+                add(&mut self.counts.invalidated, 1);
+                if let Some(decisions) = &mut self.decisions {
+                    decisions.push(HitDecision {
+                        source: self.source_index,
+                        subject: hit.subject,
+                        kind: DecisionKind::Invalidated,
+                    });
+                }
+            }
+        }
+        self.diagnostics.push(diagnostic);
+    }
+}
+
+/// Verifies and reconciles one source's valid offers against the hits
+/// retained so far, and attributes counts and decisions to that source.
+struct Admission<'a, SourceId, S: SubjectRef, Context, A, E, Verifier> {
+    hits: &'a mut Vec<RoutedHit<SourceId, S, A, E>>,
     decisions: Option<&'a mut Vec<HitDecision<S>>>,
     source_id: &'a SourceId,
     source_index: SourceIndex,
@@ -967,13 +1041,14 @@ struct RoutingSink<'a, SourceId, S: SubjectRef, Context, A, E, Verifier> {
     context: &'a RetrievalContext<Context>,
     verifier: &'a Verifier,
     reconciliation: ReconciliationPolicy,
-    counts: HitCounts,
+    counts: &'a mut HitCounts,
 }
 
 impl<SourceId, S: SubjectRef, Context, A, E, Verifier>
-    RoutingSink<'_, SourceId, S, Context, A, E, Verifier>
+    Admission<'_, SourceId, S, Context, A, E, Verifier>
 where
     SourceId: Clone,
+    Verifier: HitVerifier<S, Context, A, E>,
 {
     /// Position of the retained hit for `subject`.
     ///
@@ -1004,22 +1079,9 @@ where
         }
     }
 
-    fn admit(&mut self, hit: PortolanHit<S, A, E>) {
-        let routed = self.routed(hit);
-        self.hits.push(routed);
-        add(&mut self.counts.admitted, 1);
-    }
-}
-
-impl<SourceId, S: SubjectRef, Context, A, E, Verifier> CandidateSink<S, A, E>
-    for RoutingSink<'_, SourceId, S, Context, A, E, Verifier>
-where
-    SourceId: Clone,
-    Verifier: HitVerifier<S, Context, A, E>,
-{
-    fn push(&mut self, mut hit: PortolanHit<S, A, E>) {
-        add(&mut self.counts.offered, 1);
-
+    /// Verify and reconcile one valid offer. The offer was already counted
+    /// as offered while it was staged.
+    fn offer(&mut self, mut hit: PortolanHit<S, A, E>) {
         if self.verifier.verify_hit(&mut hit, self.context) == VerificationOutcome::Reject {
             add(&mut self.counts.rejected, 1);
             self.decide(&hit.subject, DecisionKind::Rejected);
@@ -1033,7 +1095,9 @@ where
             }
         };
         let Some(index) = existing else {
-            self.admit(hit);
+            let routed = self.routed(hit);
+            self.hits.push(routed);
+            add(&mut self.counts.admitted, 1);
             return;
         };
 
@@ -1055,10 +1119,6 @@ where
             add(&mut self.counts.suppressed, 1);
         }
     }
-
-    fn diagnose(&mut self, diagnostic: SourceDiagnostic) {
-        self.diagnostics.push(diagnostic);
-    }
 }
 
 #[cfg(test)]
@@ -1070,6 +1130,7 @@ mod tests {
         VerificationOutcome, subject_verifier,
     };
     use alloc::vec::Vec;
+    use core::cell::RefCell;
     use portolan_core::{PortolanHit, RetrievalBudget, RetrievalContext, RetrievalOrigin, Score};
     use portolan_query::PortolanQuery;
     use portolan_source::{BudgetLimit, CandidateSink, RetrievalSource, SourceDiagnostic};
@@ -1158,7 +1219,11 @@ mod tests {
     fn assert_balanced(counts: HitCounts, what: &str) {
         assert_eq!(
             counts.offered,
-            counts.admitted + counts.rejected + counts.suppressed + counts.replacing,
+            counts.admitted
+                + counts.invalidated
+                + counts.rejected
+                + counts.suppressed
+                + counts.replacing,
             "{what}: every offered candidate is counted exactly once in {counts:?}"
         );
     }
@@ -1219,6 +1284,7 @@ mod tests {
             HitCounts {
                 offered: 3,
                 admitted: 2,
+                invalidated: 0,
                 rejected: 1,
                 suppressed: 0,
                 replacing: 0,
@@ -1229,6 +1295,7 @@ mod tests {
             HitCounts {
                 offered: 3,
                 admitted: 1,
+                invalidated: 0,
                 rejected: 0,
                 suppressed: 1,
                 replacing: 1,
@@ -1362,6 +1429,286 @@ mod tests {
             outcome.report.sources[1].diagnostics,
             [SourceDiagnostic::BudgetExhausted {
                 limit: BudgetLimit::VirtualExpansions,
+            }]
+        );
+    }
+
+    /// One thing a [`ScriptSource`] does, in order.
+    #[derive(Clone, Copy)]
+    enum Step {
+        Offer(&'static str, f32),
+        Fail { partial: bool },
+    }
+
+    /// Source that replays a fixed script of offers and backend failures.
+    struct ScriptSource(&'static [Step]);
+
+    impl RetrievalSource<DemoSubject> for ScriptSource {
+        fn retrieve_into(
+            &self,
+            _query: &PortolanQuery,
+            _context: &RetrievalContext,
+            _budget: RetrievalBudget,
+            out: &mut dyn CandidateSink<DemoSubject>,
+        ) {
+            for &step in self.0 {
+                match step {
+                    Step::Offer(subject, score) => out.push(PortolanHit::new(
+                        DemoSubject(subject),
+                        Score::new(score),
+                        RetrievalOrigin::ContextCache,
+                    )),
+                    Step::Fail { partial } => out.diagnose(SourceDiagnostic::BackendFailed {
+                        reason: "backend unavailable",
+                        partial,
+                    }),
+                }
+            }
+        }
+    }
+
+    const RELIABLE: ScriptSource = ScriptSource(&[Step::Offer("a", 0.4)]);
+    const FAILING: ScriptSource = ScriptSource(&[
+        Step::Offer("a", 0.9),
+        Step::Offer("b", 0.8),
+        Step::Fail { partial: false },
+    ]);
+    const PARTIAL: ScriptSource = ScriptSource(&[
+        Step::Offer("a", 0.9),
+        Step::Offer("b", 0.8),
+        Step::Fail { partial: true },
+    ]);
+    const FALLBACK: ScriptSource = ScriptSource(&[Step::Offer("b", 0.6)]);
+
+    /// What a routed pass kept and what the verifier was shown, for comparing
+    /// passes that differ only in [`RouteExplain`].
+    struct Observed {
+        winners: Vec<(&'static str, &'static str, f32)>,
+        verified: Vec<(&'static str, f32)>,
+        report: super::RouteReport<&'static str, DemoSubject>,
+    }
+
+    fn route_observed(
+        sources: &[RouteSource<'_, &'static str, DemoSubject>],
+        stop_after_total_hits: Option<u32>,
+        explain: RouteExplain,
+    ) -> Observed {
+        let verified = RefCell::new(Vec::new());
+        let recording = |hit: &mut PortolanHit<DemoSubject>, _context: &RetrievalContext| {
+            verified
+                .borrow_mut()
+                .push((hit.subject.0, hit.score.as_f32()));
+            VerificationOutcome::Retain
+        };
+        let query = PortolanQuery::text("q");
+        let context = RetrievalContext::default();
+        let request = RouteRequest::new(&query, &context)
+            .with_policy(RoutePolicy {
+                stop_after_total_hits,
+                reconciliation_policy: ReconciliationPolicy::KeepBestByScore,
+                ..RoutePolicy::exhaustive()
+            })
+            .with_explain(explain);
+
+        let outcome = RetrievalRouter::new().route(&request, sources, &recording);
+
+        for record in &outcome.report.sources {
+            assert_balanced(record.counts, record.id);
+        }
+        for stage in &outcome.report.stages {
+            assert_balanced(stage.counts, "stage");
+        }
+        assert_balanced(outcome.report.totals, "totals");
+        Observed {
+            winners: outcome
+                .hits
+                .iter()
+                .map(|routed| {
+                    (
+                        routed.source,
+                        routed.hit.subject.0,
+                        routed.hit.score.as_f32(),
+                    )
+                })
+                .collect(),
+            verified: verified.into_inner(),
+            report: outcome.report,
+        }
+    }
+
+    /// Route under both explain levels and check they agree on everything but
+    /// the decision list.
+    fn route_both(
+        sources: &[RouteSource<'_, &'static str, DemoSubject>],
+        stop_after_total_hits: Option<u32>,
+    ) -> Observed {
+        let summary = route_observed(sources, stop_after_total_hits, RouteExplain::Summary);
+        let detailed = route_observed(sources, stop_after_total_hits, RouteExplain::Decisions);
+        assert!(summary.report.decisions.is_empty());
+        assert_eq!(summary.winners, detailed.winners);
+        assert_eq!(summary.verified, detailed.verified);
+        assert_eq!(summary.report.sources, detailed.report.sources);
+        assert_eq!(summary.report.stages, detailed.report.stages);
+        assert_eq!(summary.report.totals, detailed.report.totals);
+        assert_eq!(summary.report.stop, detailed.report.stop);
+        detailed
+    }
+
+    fn invalidated_by_failing_source() -> [HitDecision<DemoSubject>; 2] {
+        [
+            HitDecision {
+                source: SourceIndex::new(1),
+                subject: DemoSubject("a"),
+                kind: DecisionKind::Invalidated,
+            },
+            HitDecision {
+                source: SourceIndex::new(1),
+                subject: DemoSubject("b"),
+                kind: DecisionKind::Invalidated,
+            },
+        ]
+    }
+
+    #[test]
+    fn failed_source_offers_never_displace_reliable_hits_or_trip_stop_limits() {
+        let sources = [
+            RouteSource::new("reliable", RouteStage::Materialized, &RELIABLE),
+            RouteSource::new("failing", RouteStage::Materialized, &FAILING),
+            RouteSource::new("fallback", RouteStage::Contextual, &FALLBACK),
+        ];
+
+        let observed = route_both(&sources, Some(2));
+        let report = &observed.report;
+
+        assert_eq!(
+            observed.winners,
+            [("reliable", "a", 0.4), ("fallback", "b", 0.6)]
+        );
+        assert_eq!(
+            observed.verified,
+            [("a", 0.4), ("b", 0.6)],
+            "invalidated offers never reach the verifier"
+        );
+        assert_eq!(
+            report.stop,
+            Some(StopReason::TotalHitLimit {
+                stage: RouteStage::Contextual,
+                admitted: 2,
+            })
+        );
+        assert_eq!(
+            report.sources[1].counts,
+            HitCounts {
+                offered: 2,
+                invalidated: 2,
+                ..HitCounts::default()
+            }
+        );
+        assert_eq!(
+            report.sources[1].diagnostics,
+            [SourceDiagnostic::BackendFailed {
+                reason: "backend unavailable",
+                partial: false,
+            }]
+        );
+        assert_eq!(report.sources[2].status, SourceStatus::Visited);
+        assert_eq!(report.totals.invalidated, 2);
+        assert_eq!(report.totals.rejected, 0);
+        assert_eq!(report.decisions, invalidated_by_failing_source());
+    }
+
+    #[test]
+    fn failed_source_offers_lose_to_fallbacks_without_a_stop_limit() {
+        let sources = [
+            RouteSource::new("reliable", RouteStage::Materialized, &RELIABLE),
+            RouteSource::new("failing", RouteStage::Materialized, &FAILING),
+            RouteSource::new("fallback", RouteStage::Contextual, &FALLBACK),
+        ];
+
+        let observed = route_both(&sources, None);
+
+        assert_eq!(
+            observed.winners,
+            [("reliable", "a", 0.4), ("fallback", "b", 0.6)]
+        );
+        assert_eq!(observed.verified, [("a", 0.4), ("b", 0.6)]);
+        assert_eq!(observed.report.stop, None);
+        assert_eq!(observed.report.decisions, invalidated_by_failing_source());
+    }
+
+    #[test]
+    fn partial_failures_leave_earlier_offers_eligible() {
+        let sources = [
+            RouteSource::new("reliable", RouteStage::Materialized, &RELIABLE),
+            RouteSource::new("partial", RouteStage::Materialized, &PARTIAL),
+            RouteSource::new("fallback", RouteStage::Contextual, &FALLBACK),
+        ];
+
+        let observed = route_both(&sources, Some(2));
+        let report = &observed.report;
+
+        assert_eq!(
+            observed.winners,
+            [("partial", "a", 0.9), ("partial", "b", 0.8)]
+        );
+        assert_eq!(observed.verified, [("a", 0.4), ("a", 0.9), ("b", 0.8)]);
+        assert_eq!(
+            report.stop,
+            Some(StopReason::TotalHitLimit {
+                stage: RouteStage::Materialized,
+                admitted: 2,
+            })
+        );
+        assert_eq!(report.sources[2].status, SourceStatus::StoppedBeforeStage);
+        assert_eq!(report.totals.invalidated, 0);
+        assert_eq!(
+            report.sources[1].counts,
+            HitCounts {
+                offered: 2,
+                admitted: 1,
+                invalidated: 0,
+                replacing: 1,
+                ..HitCounts::default()
+            }
+        );
+    }
+
+    #[test]
+    fn offers_after_a_failure_survive_when_the_source_recovers() {
+        const RECOVERING: ScriptSource = ScriptSource(&[
+            Step::Offer("a", 0.9),
+            Step::Fail { partial: false },
+            Step::Offer("b", 0.8),
+            Step::Offer("c", 0.7),
+        ]);
+        let sources = [RouteSource::new(
+            "recovering",
+            RouteStage::Materialized,
+            &RECOVERING,
+        )];
+
+        let observed = route_both(&sources, None);
+
+        assert_eq!(
+            observed.winners,
+            [("recovering", "b", 0.8), ("recovering", "c", 0.7)]
+        );
+        assert_eq!(observed.verified, [("b", 0.8), ("c", 0.7)]);
+        assert_eq!(
+            observed.report.sources[0].counts,
+            HitCounts {
+                offered: 3,
+                admitted: 2,
+                invalidated: 1,
+                ..HitCounts::default()
+            }
+        );
+        assert_eq!(
+            observed.report.decisions,
+            [HitDecision {
+                source: SourceIndex::new(0),
+                subject: DemoSubject("a"),
+                kind: DecisionKind::Invalidated,
             }]
         );
     }

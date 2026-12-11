@@ -2609,6 +2609,47 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_live_source_does_not_publish_hits_invalidated_by_a_backend_failure() {
+        #[derive(Clone, Copy, Debug)]
+        struct FailingSnapshotSource;
+
+        impl RetrievalSource<DemoSubject> for FailingSnapshotSource {
+            fn retrieve_into(
+                &self,
+                _query: &PortolanQuery,
+                _context: &RetrievalContext,
+                _budget: portolan_core::RetrievalBudget,
+                out: &mut dyn CandidateSink<DemoSubject>,
+            ) {
+                out.push(PortolanHit::new(
+                    DemoSubject("camera.stale"),
+                    Score::new(1.0),
+                    RetrievalOrigin::MaterializedIndex,
+                ));
+                out.diagnose(portolan_source::SourceDiagnostic::BackendFailed {
+                    reason: "index unavailable",
+                    partial: false,
+                });
+            }
+        }
+
+        let source = SnapshotLiveSource::new(FailingSnapshotSource);
+        let mut session: Box<dyn LiveSession<DemoSubject>> = source.begin_session(
+            QuerySessionId::new(1),
+            PortolanQuery::<(), ()>::text("camera"),
+            RetrievalContext::default(),
+            portolan_core::RetrievalBudget::interactive_default(),
+        );
+        let mut buffer = SourceEventBuffer::new();
+        session.poll_events_into(&mut buffer);
+
+        assert!(matches!(
+            &buffer.as_slice()[1],
+            SourceSearchEvent::ApplyPatch { ops, .. } if ops.is_empty()
+        ));
+    }
+
+    #[test]
     fn canceled_snapshot_live_source_emits_begin_then_canceled() {
         let source = SnapshotLiveSource::new(DemoSnapshotSource);
         let mut session: Box<dyn LiveSession<DemoSubject>> = source.begin_session(
