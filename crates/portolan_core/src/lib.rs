@@ -194,15 +194,31 @@ impl<S: SubjectRef, A, E> PortolanHit<S, A, E> {
 /// Callers pass one budget into a retrieval pass so sources and routers can
 /// stay bounded. You typically construct this once and pass it through source
 /// or router methods.
+///
+/// Not every limit can be enforced by the same layer. Portolan's router
+/// enforces what it can observe and passes the rest on to sources:
+///
+/// | Limit | Enforced by | Scope |
+/// | --- | --- | --- |
+/// | [`Self::max_time_us`] | the router between sources, given a [`Clock`]; sources that honor the deadline they receive | one routed pass |
+/// | [`Self::max_candidates_per_source`] | the router as a backstop; sources that honor it | each source |
+/// | [`Self::max_virtual_expansions`] | sources only | each source |
+/// | [`Self::max_nodes_scanned`] | sources only | each source |
+///
+/// A source that reaches a limit it enforces itself should say so with a
+/// budget-exhausted diagnostic rather than return a silently short result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetrievalBudget {
-    /// Candidate cap per source.
+    /// Most candidates one source may offer.
     pub max_candidates_per_source: u32,
-    /// Cap on virtual expansions.
+    /// Most virtual expansions one source may perform.
     pub max_virtual_expansions: u32,
-    /// Cap on scanned nodes.
+    /// Most nodes one source may scan.
     pub max_nodes_scanned: u32,
-    /// Wall-clock work budget in microseconds.
+    /// Wall-clock time budget in microseconds.
+    ///
+    /// For a routed pass this covers the whole pass, and each source receives
+    /// the time remaining when it starts.
     pub max_time_us: u64,
 }
 
@@ -218,6 +234,76 @@ impl RetrievalBudget {
             max_nodes_scanned: 256,
             max_time_us: 5_000,
         }
+    }
+}
+
+/// Monotonic time source for retrieval budgets and timing.
+///
+/// Portolan never reads ambient time. Hosts that want timings or an enforced
+/// time budget pass a clock explicitly. On native targets with the `std`
+/// feature, [`StdClock`] is ready to use; hosts on other targets, such as
+/// `wasm32-unknown-unknown`, implement this trait over their platform's
+/// monotonic timer.
+///
+/// ```
+/// use core::cell::Cell;
+/// use portolan_core::Clock;
+///
+/// /// A clock that tests advance by hand.
+/// struct ManualClock(Cell<u64>);
+///
+/// impl Clock for ManualClock {
+///     fn now_us(&self) -> u64 {
+///         self.0.get()
+///     }
+/// }
+///
+/// let clock = ManualClock(Cell::new(10));
+/// clock.0.set(250);
+/// assert_eq!(clock.now_us(), 250);
+/// ```
+pub trait Clock {
+    /// Microseconds since an origin that stays fixed for the clock's
+    /// lifetime.
+    ///
+    /// Successive calls must never return a smaller value.
+    fn now_us(&self) -> u64;
+}
+
+/// [`Clock`] backed by [`std::time::Instant`].
+///
+/// Its origin is the moment it was created. It cannot be used on
+/// `wasm32-unknown-unknown`, where `Instant` is unavailable; implement
+/// [`Clock`] over the platform's timer there instead.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug)]
+pub struct StdClock {
+    origin: std::time::Instant,
+}
+
+#[cfg(feature = "std")]
+impl StdClock {
+    /// Create a clock whose origin is now.
+    pub fn new() -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl Default for StdClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "std")]
+impl Clock for StdClock {
+    fn now_us(&self) -> u64 {
+        // Saturate rather than wrap: u64 microseconds cover about 584,000
+        // years.
+        u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
 }
 
@@ -289,4 +375,20 @@ pub trait AffordanceResolver<S: SubjectRef, A> {
 
     /// Resolve a hit affordance into a host action descriptor.
     fn resolve(&self, subject: &S, affordance: &Affordance<A>) -> Option<Self::Resolved>;
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::{Clock, StdClock};
+
+    #[test]
+    fn std_clock_never_goes_backwards() {
+        let clock = StdClock::new();
+        let mut previous = clock.now_us();
+        for _ in 0..1_000 {
+            let now = clock.now_us();
+            assert!(now >= previous, "{now} < {previous}");
+            previous = now;
+        }
+    }
 }

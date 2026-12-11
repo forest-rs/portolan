@@ -188,8 +188,10 @@ pub mod leit {
     pub use portolan_leit::*;
 }
 
+#[cfg(feature = "std")]
+pub use portolan_core::StdClock;
 pub use portolan_core::{
-    Affordance, AffordanceResolver, Evidence, FieldId, PortolanHit, RetrievalBudget,
+    Affordance, AffordanceResolver, Clock, Evidence, FieldId, PortolanHit, RetrievalBudget,
     RetrievalContext, RetrievalOrigin, Score, StandardAffordance, SubjectRef,
 };
 pub use portolan_filter::{
