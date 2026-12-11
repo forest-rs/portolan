@@ -250,6 +250,87 @@ impl<Detail> StatusUpdate<Detail> {
     }
 }
 
+/// Capability a live source must declare before emitting a kind of update.
+///
+/// [`ProtocolViolation::UndeclaredCapability`] names one of these when a
+/// source emits an update that its [`SourceCapabilities`] do not allow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SourceCapability {
+    /// [`SourceCapabilities::streams_partial_results`].
+    StreamsPartialResults,
+    /// [`SourceCapabilities::revises_results`].
+    RevisesResults,
+    /// [`SourceCapabilities::retracts_results`].
+    RetractsResults,
+    /// [`SourceCapabilities::reports_progress`].
+    ReportsProgress,
+}
+
+/// Live protocol rule that a source session broke.
+///
+/// [`LiveCoordinatorSession`] fails a source when one of its events breaks the
+/// live protocol, and reports the broken rule in
+/// [`SearchEvent::StatusChanged::violation`]. Result ids are the source-local
+/// ids from the offending event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProtocolViolation {
+    /// The event carried a different query session id than the session it
+    /// belongs to.
+    SessionMismatch {
+        /// Session id the coordinator opened the source session with.
+        expected: QuerySessionId,
+        /// Session id the event carried.
+        found: QuerySessionId,
+    },
+    /// The event's revision did not increase past the previous event's.
+    StaleRevision {
+        /// Revision of the previous accepted event.
+        previous: Revision,
+        /// Revision the event carried.
+        found: Revision,
+    },
+    /// The source emitted an event after reporting a terminal status.
+    EventAfterTerminal,
+    /// The source emitted a second [`SourceSearchEvent::Begin`].
+    RepeatedBegin,
+    /// The source emitted a patch, progress, or status event before
+    /// [`SourceSearchEvent::Begin`].
+    EventBeforeBegin,
+    /// An insert reused a result id that is still delivered.
+    DuplicateResultId {
+        /// Reused result id.
+        result_id: LocalResultId,
+    },
+    /// A replace, remove, or move named a result id that the source never
+    /// delivered or already removed.
+    UnknownResultId {
+        /// Unknown result id.
+        result_id: LocalResultId,
+    },
+    /// A replace changed the subject associated with a result id.
+    SubjectChanged {
+        /// Result id whose subject changed.
+        result_id: LocalResultId,
+    },
+    /// A move named an anchor that is not a delivered result, or the moved
+    /// result itself.
+    InvalidMoveAnchor {
+        /// Result being moved.
+        result_id: LocalResultId,
+        /// Anchor the move named.
+        anchor: LocalResultId,
+    },
+    /// The source emitted an update that its declared capabilities do not
+    /// allow.
+    UndeclaredCapability {
+        /// Capability the update requires.
+        capability: SourceCapability,
+    },
+    /// The session reported itself terminal without first emitting a
+    /// terminal status.
+    EndedWithoutTerminalStatus,
+}
+
 /// One source-local result carried by patch operations.
 ///
 /// Sources create this when they insert or replace one hit within a live
@@ -632,6 +713,12 @@ pub enum SearchEvent<
         stage: RouteStage,
         /// New status for the source.
         status: StatusUpdate<Detail>,
+        /// Live protocol rule the source broke, when the coordinator itself
+        /// failed the source.
+        ///
+        /// This is `None` for statuses the source reported and for
+        /// cancellation.
+        violation: Option<ProtocolViolation>,
     },
     /// Coordinator observed all source sessions reach terminal states.
     SessionFinished {
@@ -958,15 +1045,18 @@ impl<S: SubjectRef, Detail> SourceProtocolState<S, Detail> {
         }
     }
 
-    fn remember_revision(&mut self, revision: Revision) -> bool {
+    fn remember_revision(&mut self, revision: Revision) -> Result<(), ProtocolViolation> {
         if let Some(previous) = self.last_revision
             && revision <= previous
         {
-            return false;
+            return Err(ProtocolViolation::StaleRevision {
+                previous,
+                found: revision,
+            });
         }
 
         self.last_revision = Some(revision);
-        true
+        Ok(())
     }
 
     fn contains_result(&self, result_id: LocalResultId) -> bool {
@@ -987,11 +1077,11 @@ impl<S: SubjectRef, Detail> SourceProtocolState<S, Detail> {
         true
     }
 
-    fn replace_result(&self, result_id: LocalResultId, subject: &S) -> bool {
+    fn known_subject(&self, result_id: LocalResultId) -> Option<&S> {
         self.known_results
             .iter()
             .find(|candidate| candidate.id == result_id)
-            .is_some_and(|candidate| &candidate.subject == subject)
+            .map(|candidate| &candidate.subject)
     }
 
     fn remove_result(&mut self, result_id: LocalResultId) -> bool {
@@ -1204,6 +1294,7 @@ where
                     source: self.active[index].source.clone(),
                     stage: self.active[index].stage,
                     status,
+                    violation: None,
                 });
                 continue;
             }
@@ -1229,7 +1320,7 @@ where
                     self.session_id,
                     &event,
                 );
-                if validation.is_err() {
+                if let Err(violation) = validation {
                     emitted += 1;
                     let revision = self.bump_revision();
                     self.active[index].protocol.terminal = true;
@@ -1239,6 +1330,7 @@ where
                         source: source.clone(),
                         stage,
                         status: StatusUpdate::new(SourceState::Failed),
+                        violation: Some(violation),
                     });
                     break;
                 }
@@ -1268,6 +1360,7 @@ where
                     source,
                     stage,
                     status: StatusUpdate::new(SourceState::Failed),
+                    violation: Some(ProtocolViolation::EndedWithoutTerminalStatus),
                 });
             }
         }
@@ -1301,7 +1394,7 @@ fn validate_source_event<S: SubjectRef, A, E, Progress, Detail>(
     capabilities: SourceCapabilities,
     session_id: QuerySessionId,
     event: &SourceSearchEvent<S, A, E, Progress, Detail>,
-) -> Result<(), ()> {
+) -> Result<(), ProtocolViolation> {
     let (event_session_id, event_revision) = match event {
         SourceSearchEvent::Begin {
             session_id,
@@ -1326,31 +1419,46 @@ fn validate_source_event<S: SubjectRef, A, E, Progress, Detail>(
     };
 
     if event_session_id != session_id {
-        return Err(());
+        return Err(ProtocolViolation::SessionMismatch {
+            expected: session_id,
+            found: event_session_id,
+        });
     }
 
-    if state.terminal || !state.remember_revision(event_revision) {
-        return Err(());
+    if state.terminal {
+        return Err(ProtocolViolation::EventAfterTerminal);
     }
+    state.remember_revision(event_revision)?;
+
+    let require = |declared: bool, capability: SourceCapability| {
+        if declared {
+            Ok(())
+        } else {
+            Err(ProtocolViolation::UndeclaredCapability { capability })
+        }
+    };
 
     match event {
         SourceSearchEvent::Begin { .. } => {
             if state.started {
-                return Err(());
+                return Err(ProtocolViolation::RepeatedBegin);
             }
             state.started = true;
         }
         SourceSearchEvent::ApplyPatch { ops, .. } => {
             if !state.started {
-                return Err(());
+                return Err(ProtocolViolation::EventBeforeBegin);
             }
 
             let inserts_results = ops
                 .iter()
                 .any(|op| matches!(op, SourcePatchOp::Insert { .. }));
             if inserts_results {
-                if state.delivered_results && !capabilities.streams_partial_results {
-                    return Err(());
+                if state.delivered_results {
+                    require(
+                        capabilities.streams_partial_results,
+                        SourceCapability::StreamsPartialResults,
+                    )?;
                 }
                 state.delivered_results = true;
             }
@@ -1359,36 +1467,58 @@ fn validate_source_event<S: SubjectRef, A, E, Progress, Detail>(
                 match op {
                     SourcePatchOp::Insert { result } => {
                         if !state.insert_result(result.id, &result.hit.subject) {
-                            return Err(());
+                            return Err(ProtocolViolation::DuplicateResultId {
+                                result_id: result.id,
+                            });
                         }
                     }
                     SourcePatchOp::Replace { result } => {
-                        if !capabilities.revises_results {
-                            return Err(());
-                        }
-                        if !state.replace_result(result.id, &result.hit.subject) {
-                            return Err(());
+                        require(
+                            capabilities.revises_results,
+                            SourceCapability::RevisesResults,
+                        )?;
+                        match state.known_subject(result.id) {
+                            None => {
+                                return Err(ProtocolViolation::UnknownResultId {
+                                    result_id: result.id,
+                                });
+                            }
+                            Some(subject) if *subject != result.hit.subject => {
+                                return Err(ProtocolViolation::SubjectChanged {
+                                    result_id: result.id,
+                                });
+                            }
+                            Some(_) => {}
                         }
                     }
                     SourcePatchOp::Remove { result_id } => {
-                        if !capabilities.retracts_results {
-                            return Err(());
-                        }
+                        require(
+                            capabilities.retracts_results,
+                            SourceCapability::RetractsResults,
+                        )?;
                         if !state.remove_result(*result_id) {
-                            return Err(());
+                            return Err(ProtocolViolation::UnknownResultId {
+                                result_id: *result_id,
+                            });
                         }
                     }
                     SourcePatchOp::MoveBefore { result_id, anchor } => {
-                        if !capabilities.revises_results {
-                            return Err(());
-                        }
+                        require(
+                            capabilities.revises_results,
+                            SourceCapability::RevisesResults,
+                        )?;
                         if !state.contains_result(*result_id) {
-                            return Err(());
+                            return Err(ProtocolViolation::UnknownResultId {
+                                result_id: *result_id,
+                            });
                         }
                         if let Some(anchor) = anchor
                             && (!state.contains_result(*anchor) || anchor == result_id)
                         {
-                            return Err(());
+                            return Err(ProtocolViolation::InvalidMoveAnchor {
+                                result_id: *result_id,
+                                anchor: *anchor,
+                            });
                         }
                     }
                 }
@@ -1396,15 +1526,16 @@ fn validate_source_event<S: SubjectRef, A, E, Progress, Detail>(
         }
         SourceSearchEvent::Progress { .. } => {
             if !state.started {
-                return Err(());
+                return Err(ProtocolViolation::EventBeforeBegin);
             }
-            if !capabilities.reports_progress {
-                return Err(());
-            }
+            require(
+                capabilities.reports_progress,
+                SourceCapability::ReportsProgress,
+            )?;
         }
         SourceSearchEvent::StatusChanged { status, .. } => {
             if !state.started {
-                return Err(());
+                return Err(ProtocolViolation::EventBeforeBegin);
             }
             if status.state.is_terminal() {
                 state.terminal = true;
@@ -1462,6 +1593,7 @@ where
             source,
             stage,
             status,
+            violation: None,
         },
     }
 }
@@ -1492,10 +1624,10 @@ fn translate_patch_op<SourceId, S: SubjectRef, A, E>(
 #[cfg(test)]
 mod tests {
     use super::{
-        LiveCoordinator, LiveSession, LiveSource, LocalResultId, QuerySessionId, Revision,
-        SearchEvent, SearchEventBuffer, SnapshotLiveSource, SourceCapabilities, SourceEventBuffer,
-        SourcePatchOp, SourceResult, SourceSearchEvent, SourceState, StagedLiveSource,
-        StagedSnapshotSource, StatusUpdate,
+        LiveCoordinator, LiveSession, LiveSource, LocalResultId, ProtocolViolation, QuerySessionId,
+        Revision, SearchEvent, SearchEventBuffer, SnapshotLiveSource, SourceCapabilities,
+        SourceCapability, SourceEventBuffer, SourcePatchOp, SourceResult, SourceSearchEvent,
+        SourceState, StagedLiveSource, StagedSnapshotSource, StatusUpdate,
     };
     use alloc::boxed::Box;
     use alloc::vec;
@@ -2591,8 +2723,9 @@ mod tests {
         assert!(matches!(events[0], SearchEvent::SessionStarted { .. }));
         assert!(matches!(
             &events[1],
-            SearchEvent::StatusChanged { source, status, .. }
+            SearchEvent::StatusChanged { source, status, violation, .. }
                 if *source == "virtual" && status.state == SourceState::Failed
+                    && *violation == Some(ProtocolViolation::EventBeforeBegin)
         ));
         assert!(matches!(events[2], SearchEvent::SessionFinished { .. }));
     }
@@ -2621,8 +2754,9 @@ mod tests {
         ));
         assert!(matches!(
             &events[2],
-            SearchEvent::StatusChanged { source, status, .. }
+            SearchEvent::StatusChanged { source, status, violation, .. }
                 if *source == "virtual" && status.state == SourceState::Failed
+                    && *violation == Some(ProtocolViolation::StaleRevision { previous: Revision::new(3), found: Revision::new(2) })
         ));
     }
 
@@ -2650,8 +2784,9 @@ mod tests {
         ));
         assert!(matches!(
             &events[2],
-            SearchEvent::StatusChanged { source, status, .. }
+            SearchEvent::StatusChanged { source, status, violation, .. }
                 if *source == "virtual" && status.state == SourceState::Failed
+                    && *violation == Some(ProtocolViolation::UnknownResultId { result_id: LocalResultId::new(9) })
         ));
     }
 
@@ -2675,8 +2810,9 @@ mod tests {
         let events = buffer.take();
         assert!(matches!(
             &events[1],
-            SearchEvent::StatusChanged { source, status, .. }
+            SearchEvent::StatusChanged { source, status, violation, .. }
                 if *source == "virtual" && status.state == SourceState::Failed
+                    && *violation == Some(ProtocolViolation::SessionMismatch { expected: QuerySessionId::new(1), found: QuerySessionId::new(2) })
         ));
     }
 
@@ -2704,8 +2840,9 @@ mod tests {
         ));
         assert!(matches!(
             &events[3],
-            SearchEvent::StatusChanged { source, status, .. }
+            SearchEvent::StatusChanged { source, status, violation, .. }
                 if *source == "virtual" && status.state == SourceState::Failed
+                    && *violation == Some(ProtocolViolation::InvalidMoveAnchor { result_id: LocalResultId::new(0), anchor: LocalResultId::new(0) })
         ));
     }
 
@@ -2733,8 +2870,9 @@ mod tests {
         ));
         assert!(matches!(
             &events[3],
-            SearchEvent::StatusChanged { source, status, .. }
+            SearchEvent::StatusChanged { source, status, violation, .. }
                 if *source == "virtual" && status.state == SourceState::Failed
+                    && *violation == Some(ProtocolViolation::SubjectChanged { result_id: LocalResultId::new(2) })
         ));
     }
 
@@ -2762,8 +2900,9 @@ mod tests {
         ));
         assert!(matches!(
             &events[3],
-            SearchEvent::StatusChanged { source, status, .. }
+            SearchEvent::StatusChanged { source, status, violation, .. }
                 if *source == "virtual" && status.state == SourceState::Failed
+                    && *violation == Some(ProtocolViolation::UndeclaredCapability { capability: SourceCapability::RevisesResults })
         ));
     }
 
@@ -2791,8 +2930,9 @@ mod tests {
         ));
         assert!(matches!(
             &events[3],
-            SearchEvent::StatusChanged { source, status, .. }
+            SearchEvent::StatusChanged { source, status, violation, .. }
                 if *source == "virtual" && status.state == SourceState::Failed
+                    && *violation == Some(ProtocolViolation::UndeclaredCapability { capability: SourceCapability::RetractsResults })
         ));
     }
 
@@ -2820,8 +2960,9 @@ mod tests {
         ));
         assert!(matches!(
             &events[2],
-            SearchEvent::StatusChanged { source, status, .. }
+            SearchEvent::StatusChanged { source, status, violation, .. }
                 if *source == "virtual" && status.state == SourceState::Failed
+                    && *violation == Some(ProtocolViolation::UndeclaredCapability { capability: SourceCapability::ReportsProgress })
         ));
     }
 
@@ -2857,9 +2998,185 @@ mod tests {
         );
         assert!(matches!(
             &events[3],
-            SearchEvent::StatusChanged { source, status, .. }
+            SearchEvent::StatusChanged { source, status, violation, .. }
                 if *source == "virtual" && status.state == SourceState::Failed
+                    && *violation == Some(ProtocolViolation::UndeclaredCapability { capability: SourceCapability::StreamsPartialResults })
         ));
+    }
+
+    type Script = fn(QuerySessionId) -> Vec<SourceSearchEvent<DemoSubject>>;
+
+    /// Live source that emits one fixed script of events, then reports itself
+    /// terminal.
+    #[derive(Clone, Copy)]
+    struct ScriptedSource {
+        capabilities: SourceCapabilities,
+        script: Script,
+    }
+
+    struct ScriptedSession {
+        session_id: QuerySessionId,
+        capabilities: SourceCapabilities,
+        script: Script,
+        done: bool,
+    }
+
+    impl LiveSession<DemoSubject> for ScriptedSession {
+        fn capabilities(&self) -> SourceCapabilities {
+            self.capabilities
+        }
+
+        fn poll_events_into(
+            &mut self,
+            out: &mut dyn super::SourceEventSink<DemoSubject>,
+        ) -> super::PollOutcome {
+            if self.done {
+                return super::PollOutcome::with_event_count(0, true);
+            }
+            self.done = true;
+            let events = (self.script)(self.session_id);
+            let count = events.len();
+            for event in events {
+                out.push(event);
+            }
+            super::PollOutcome::with_event_count(count, true)
+        }
+
+        fn cancel(&mut self) {}
+    }
+
+    impl LiveSource<DemoSubject> for ScriptedSource {
+        fn begin_session(
+            &self,
+            session_id: QuerySessionId,
+            _query: PortolanQuery,
+            _context: RetrievalContext,
+            _budget: portolan_core::RetrievalBudget,
+        ) -> Box<dyn LiveSession<DemoSubject> + 'static> {
+            Box::new(ScriptedSession {
+                session_id,
+                capabilities: self.capabilities,
+                script: self.script,
+                done: false,
+            })
+        }
+    }
+
+    impl StagedLiveSource<DemoSubject> for ScriptedSource {
+        fn stage(&self) -> RouteStage {
+            RouteStage::Virtual
+        }
+    }
+
+    /// Run one scripted source to completion and return the violation on its
+    /// coordinator-generated failure, if any.
+    fn scripted_violation(script: Script) -> Option<ProtocolViolation> {
+        let source = ScriptedSource {
+            capabilities: SourceCapabilities::snapshot(),
+            script,
+        };
+        let sources = [("virtual", &source as &dyn StagedLiveSource<DemoSubject>)];
+        let coordinator = LiveCoordinator::new();
+        let mut session = coordinator.begin_session(
+            RoutePlan::standard(),
+            &sources,
+            PortolanQuery::<(), ()>::text("camera"),
+            RetrievalContext::default(),
+            portolan_core::RetrievalBudget::interactive_default(),
+        );
+        let mut buffer = SearchEventBuffer::new();
+        assert!(
+            session.poll_events_into(&mut buffer).terminal,
+            "scripted sources finish in one poll"
+        );
+        buffer.take().into_iter().find_map(|event| match event {
+            SearchEvent::StatusChanged {
+                status, violation, ..
+            } if status.state == SourceState::Failed => violation,
+            _ => None,
+        })
+    }
+
+    fn begin(session_id: QuerySessionId, revision: u64) -> SourceSearchEvent<DemoSubject> {
+        SourceSearchEvent::Begin {
+            session_id,
+            revision: Revision::new(revision),
+            capabilities: SourceCapabilities::snapshot(),
+        }
+    }
+
+    fn insert(
+        session_id: QuerySessionId,
+        revision: u64,
+        ids: &[u64],
+    ) -> SourceSearchEvent<DemoSubject> {
+        SourceSearchEvent::ApplyPatch {
+            session_id,
+            revision: Revision::new(revision),
+            ops: ids
+                .iter()
+                .map(|&id| SourcePatchOp::Insert {
+                    result: SourceResult::new(
+                        LocalResultId::new(id),
+                        PortolanHit::new(
+                            DemoSubject("camera.main"),
+                            Score::new(1.0),
+                            RetrievalOrigin::VirtualScan,
+                        ),
+                    ),
+                })
+                .collect(),
+        }
+    }
+
+    fn complete(session_id: QuerySessionId, revision: u64) -> SourceSearchEvent<DemoSubject> {
+        SourceSearchEvent::StatusChanged {
+            session_id,
+            revision: Revision::new(revision),
+            status: StatusUpdate::new(SourceState::Complete),
+        }
+    }
+
+    #[test]
+    fn well_behaved_scripted_source_completes_without_violation() {
+        assert_eq!(
+            scripted_violation(|id| vec![begin(id, 0), insert(id, 1, &[0]), complete(id, 2)]),
+            None
+        );
+    }
+
+    #[test]
+    fn coordinator_reports_session_ending_without_terminal_status() {
+        assert_eq!(
+            scripted_violation(|id| vec![begin(id, 0), insert(id, 1, &[0])]),
+            Some(ProtocolViolation::EndedWithoutTerminalStatus)
+        );
+    }
+
+    #[test]
+    fn coordinator_reports_duplicate_result_id() {
+        assert_eq!(
+            scripted_violation(|id| vec![begin(id, 0), insert(id, 1, &[4, 4])]),
+            Some(ProtocolViolation::DuplicateResultId {
+                result_id: LocalResultId::new(4)
+            })
+        );
+    }
+
+    #[test]
+    fn coordinator_reports_repeated_begin() {
+        assert_eq!(
+            scripted_violation(|id| vec![begin(id, 0), begin(id, 1)]),
+            Some(ProtocolViolation::RepeatedBegin)
+        );
+    }
+
+    #[test]
+    fn coordinator_reports_event_after_terminal_status() {
+        assert_eq!(
+            scripted_violation(|id| vec![begin(id, 0), complete(id, 1), insert(id, 2, &[0])]),
+            Some(ProtocolViolation::EventAfterTerminal)
+        );
     }
 
     #[test]
@@ -2887,8 +3204,9 @@ mod tests {
         assert!(events.iter().any(|event| {
             matches!(
                 event,
-                SearchEvent::StatusChanged { source, status, .. }
+                SearchEvent::StatusChanged { source, status, violation, .. }
                     if *source == "virtual" && status.state == SourceState::Canceled
+                    && violation.is_none()
             )
         }));
         assert!(
@@ -2924,8 +3242,9 @@ mod tests {
         ));
         assert!(matches!(
             &events[2],
-            SearchEvent::StatusChanged { source, status, .. }
+            SearchEvent::StatusChanged { source, status, violation, .. }
                 if *source == "virtual" && status.state == SourceState::Canceled
+                    && violation.is_none()
         ));
         assert!(matches!(events[3], SearchEvent::SessionFinished { .. }));
     }
@@ -2955,8 +3274,9 @@ mod tests {
         assert!(events.iter().any(|event| {
             matches!(
                 event,
-                SearchEvent::StatusChanged { source, status, .. }
+                SearchEvent::StatusChanged { source, status, violation, .. }
                     if *source == "virtual" && status.state == SourceState::Stale
+                    && violation.is_none()
             )
         }));
     }
@@ -2987,8 +3307,9 @@ mod tests {
         ));
         assert!(matches!(
             &events[2],
-            SearchEvent::StatusChanged { source, status, .. }
+            SearchEvent::StatusChanged { source, status, violation, .. }
                 if *source == "virtual" && status.state == SourceState::Stale
+                    && violation.is_none()
         ));
         assert!(matches!(events[3], SearchEvent::SessionFinished { .. }));
     }

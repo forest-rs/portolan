@@ -298,9 +298,18 @@ fn print_event(event: &SearchEvent<&str, DemoSubject, StandardAffordance, (), u8
                 }
             }
         }
-        SearchEvent::StatusChanged { source, status, .. } => {
-            println!("  status: {source} -> {:?}", status.state);
-        }
+        SearchEvent::StatusChanged {
+            source,
+            status,
+            violation,
+            ..
+        } => match violation {
+            Some(violation) => println!(
+                "  status: {source} -> {:?} (protocol violation: {violation:?})",
+                status.state
+            ),
+            None => println!("  status: {source} -> {:?}", status.state),
+        },
         SearchEvent::SessionFinished { session_id, .. } => {
             println!("  session finished: {}", session_id.get());
         }

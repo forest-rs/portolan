@@ -167,9 +167,10 @@ pub use portolan_filter::{
 };
 pub use portolan_live::{
     LiveCoordinator, LiveCoordinatorSession, LiveSession, LiveSource, LocalResultId, PollOutcome,
-    QuerySessionId, Revision, SearchEvent, SearchEventBuffer, SessionPatchOp, SessionResultId,
-    SnapshotLiveSource, SourceCapabilities, SourceEventBuffer, SourcePatchOp, SourceSearchEvent,
-    SourceState, StagedLiveSource, StagedSnapshotSource, StatusUpdate,
+    ProtocolViolation, QuerySessionId, Revision, SearchEvent, SearchEventBuffer, SessionPatchOp,
+    SessionResultId, SnapshotLiveSource, SourceCapabilities, SourceCapability, SourceEventBuffer,
+    SourcePatchOp, SourceSearchEvent, SourceState, StagedLiveSource, StagedSnapshotSource,
+    StatusUpdate,
 };
 pub use portolan_observe::{RetrievalTrace, StopReason};
 pub use portolan_query::{ParsedQuery, PortolanQuery};
