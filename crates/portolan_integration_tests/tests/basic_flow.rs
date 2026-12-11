@@ -3,7 +3,7 @@
 
 //! Integration test covering the minimal typed retrieval flow.
 
-use leit_core::{FieldId, Score};
+use leit_common::{FieldId, Score};
 use portolan_core::{
     Affordance, Evidence, PortolanHit, RetrievalBudget, RetrievalContext, RetrievalOrigin,
     StandardAffordance,

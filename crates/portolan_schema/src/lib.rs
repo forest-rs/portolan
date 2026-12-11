@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use hashbrown::HashMap;
 
-use leit_core::FieldId;
+use leit_common::FieldId;
 use portolan_core::{Affordance, StandardAffordance, SubjectRef};
 
 /// One materialized text field emitted from a host projection.
@@ -257,7 +257,7 @@ mod tests {
     use alloc::vec;
 
     use super::{ProjectionCatalog, ProjectionCatalogError, SubjectProjection};
-    use leit_core::FieldId;
+    use leit_common::FieldId;
     use portolan_core::StandardAffordance;
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]

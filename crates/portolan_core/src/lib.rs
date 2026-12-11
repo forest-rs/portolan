@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::hash::Hash;
 
-pub use leit_core::{FieldId, Score};
+pub use leit_common::{FieldId, Score};
 
 /// Trait bound for host-defined retrievable subjects.
 ///

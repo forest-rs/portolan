@@ -170,9 +170,9 @@ lexical indexing, canonical world state, or host action execution.
 - `portolan` depends inward on the main Portolan crates and may expose
   optional modules for heavier layers such as schema, ingest, and Leit-backed
   retrieval.
-- `portolan_core` depends on `leit_core` for shared score and field vocabulary.
+- `portolan_core` depends on `leit_common` for shared score and field vocabulary.
 - `portolan_filter` depends only on `alloc`.
-- `portolan_schema` depends on `portolan_core` and `leit_core`.
+- `portolan_schema` depends on `portolan_core` and `leit_common`.
 - `portolan_query` has no Portolan crate dependencies.
 - `portolan_source` depends on `portolan_core` and `portolan_query`.
 - `portolan_ingest` depends on `portolan_schema` and specific backend crates such as `leit_*`.

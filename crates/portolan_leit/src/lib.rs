@@ -29,7 +29,8 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use leit_index::{
-    ExecutionWorkspace, FilterEvaluator, FilterSlotId, InMemoryIndex, NoFilter, SearchScorer,
+    ExecutionWorkspace, FilterEvaluator, FilterSlotId, InMemoryIndex, NoFilter, PlanOptions,
+    SearchScorer,
 };
 use portolan_core::{
     Evidence, PortolanHit, RetrievalBudget, RetrievalContext, RetrievalOrigin, Score, SubjectRef,
@@ -582,11 +583,14 @@ where
         };
         let limit = budget.max_candidates_per_source as usize;
 
-        if let Ok(hits) =
-            self.workspace
-                .borrow_mut()
-                .search(self.index, &lowered, limit, self.scorer, &filter)
-        {
+        if let Ok(hits) = self.workspace.borrow_mut().search(
+            self.index,
+            &lowered,
+            limit,
+            self.scorer,
+            PlanOptions::default(),
+            &filter,
+        ) {
             for hit in hits {
                 if let Some(subject) = self.mapper.map_subject(hit.id) {
                     let mut portolan_hit =
