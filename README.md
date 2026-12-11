@@ -139,8 +139,12 @@ The smallest useful mental model is:
 
 - define a host subject type
 - build one or more retrieval sources
-- route a `PortolanQuery` through them
-- render the returned `PortolanHit` values
+- register each source with an id and a stage as a `RouteSource`
+- route a `RouteRequest` through them with `RetrievalRouter::route`
+- render the returned hits, each tagged with the source that produced it
+- read the `RouteReport` to see what every source offered, what was
+  admitted, rejected, or suppressed, what sources reported about themselves,
+  and why routing stopped
 - resolve selected affordances back into host actions
 
 ## `no_std` and `alloc`
@@ -169,9 +173,8 @@ Its tests run under `std`.
 - `portolan_ingest`: materialization from projected subjects into retrieval backends
 - `portolan_leit`: adapters that lower Portolan retrieval into `leit_*`
 - `portolan_live`: live query sessions, patch events, and multi-source coordination
-- `portolan_observe`: retrieval trace records and observation helpers
 - `portolan_query`: small, host-extensible query model
-- `portolan_route`: staged, multi-source retrieval orchestration
+- `portolan_route`: staged, multi-source retrieval orchestration and the route report
 - `portolan_schema`: subject projection records and materialized field contracts
 - `portolan_source`: synchronous source and sink seams for the first retrieval slice
 - `portolan_integration_tests`: cross-crate integration coverage

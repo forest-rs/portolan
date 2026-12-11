@@ -76,10 +76,20 @@ lexical indexing, canonical world state, or host action execution.
     context cache, visible workset, virtual scan, or derived result.
 - `route`
   - The staged execution of multiple sources under one plan, policy, query, and
-    context.
+    context. Each source is registered with a host-chosen id and the stage it
+    runs in.
+- `route report`
+  - The structured account of one route: per source, whether it ran and what
+    it offered, what was admitted, rejected, suppressed, or replacing, and the
+    diagnostics it reported; per stage, the same counts; and why routing
+    stopped. Optionally, the individual decisions behind those counts.
+- `source diagnostic`
+  - A typed statement a source makes about its own retrieval, such as
+    declining a filter or exhausting a budget, so that an empty or short result
+    is never silent.
 - `verification`
   - A host-owned finalization step that retains or rejects routed hits against
-    canonical truth before they reach the caller sink.
+    canonical truth before they are admitted.
 - `reconciliation`
   - The policy Portolan applies when multiple sources emit the same subject,
     such as retaining all hits, keeping the first, or keeping the best score.
@@ -111,14 +121,13 @@ lexical indexing, canonical world state, or host action execution.
     planning.
 - `portolan_source`
   - Owns the first retrieval seam: sources push candidates into sinks under an
-    explicit context and budget.
+    explicit context and budget, and report typed diagnostics (declined
+    filters, ignored scopes, exhausted budgets, backend failures) through the
+    same sink.
   - Explicitly does not own async runtimes, fusion policy, or materialization.
 - `portolan_ingest`
   - Owns projection-to-index materialization workflows.
   - Explicitly does not own query execution or routing.
-- `portolan_observe`
-  - Owns generic trace records for retrieval execution and later diagnostics.
-  - Explicitly does not own routing policy or source execution.
 - `portolan_live`
   - Owns live query sessions, patch/event vocabulary, snapshot lifting, and
     one calm coordinated observation model over several sources.
@@ -129,7 +138,9 @@ lexical indexing, canonical world state, or host action execution.
     ingest or index-building layers.
   - Explicitly does not own routing or retrieval execution.
 - `portolan_route`
-  - Owns staged multi-source orchestration over object-safe retrieval sources.
+  - Owns staged multi-source orchestration over object-safe retrieval sources,
+    and the route report that accounts for every candidate by source and
+    stage. See [route-report.md](route-report.md).
   - Explicitly does not own source-specific lowering or host action execution.
 - `portolan_leit`
   - Owns lowering from Portolan query envelopes into `leit_*` textual retrieval
@@ -156,8 +167,7 @@ lexical indexing, canonical world state, or host action execution.
 - `portolan_query` has no Portolan crate dependencies.
 - `portolan_source` depends on `portolan_core` and `portolan_query`.
 - `portolan_ingest` depends on `portolan_schema` and specific backend crates such as `leit_*`.
-- `portolan_observe` depends on `portolan_core`.
-- `portolan_route` depends on `portolan_core`, `portolan_observe`, `portolan_query`, and `portolan_source`.
+- `portolan_route` depends on `portolan_core`, `portolan_query`, and `portolan_source`.
 - Adapter crates such as `portolan_leit` depend inward on Portolan core crates
   and outward on `leit_*`.
 - Core crates must not depend on UI, async runtimes, or host application code.
