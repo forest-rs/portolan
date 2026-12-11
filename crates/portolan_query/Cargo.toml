@@ -6,7 +6,6 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Small query model for Portolan retrieval"
 readme = "README.md"
 keywords.workspace = true
@@ -14,10 +13,7 @@ categories.workspace = true
 
 [features]
 default = ["std"]
-std = ["portolan_core/std"]
-
-[dependencies]
-portolan_core = { workspace = true }
+std = []
 
 [lints]
 workspace = true

@@ -332,9 +332,6 @@ dependencies = [
 [[package]]
 name = "portolan_query"
 version = "0.1.0"
-dependencies = [
- "portolan_core",
-]
 
 [[package]]
 name = "portolan_route"

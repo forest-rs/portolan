@@ -6,12 +6,11 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Cross-crate integration tests for Portolan"
 readme = "README.md"
 publish = false
 
-[dependencies]
+[dev-dependencies]
 leit_core = { features = ["std"], workspace = true }
 leit_index = { features = ["std"], workspace = true }
 leit_text = { features = ["std"], workspace = true }
