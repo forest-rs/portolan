@@ -614,12 +614,13 @@ fn main() {
     println!("   sources:");
     for record in &response.report.sources {
         println!(
-            "     - {} ({}) {:?}: offered={} admitted={} rejected={} suppressed={} replacing={}",
+            "     - {} ({}) {:?}: offered={} admitted={} invalidated={} rejected={} suppressed={} replacing={}",
             record.id,
             stage_label(record.stage),
             record.status,
             record.counts.offered,
             record.counts.admitted,
+            record.counts.invalidated,
             record.counts.rejected,
             record.counts.suppressed,
             record.counts.replacing
@@ -633,6 +634,9 @@ fn main() {
         for decision in &response.report.decisions {
             let source = response.report.sources[decision.source.get()].id;
             let what = match decision.kind {
+                DecisionKind::Invalidated => {
+                    String::from("invalidated by the source's backend failure")
+                }
                 DecisionKind::Rejected => String::from("rejected by verification"),
                 DecisionKind::Suppressed { kept } => format!(
                     "suppressed; already kept from {}",

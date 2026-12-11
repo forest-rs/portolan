@@ -21,7 +21,14 @@ context, budget, plan, policy, and how much to explain) and returns a
 - `report`, a `RouteReport` that accounts for every offered candidate by source
   and by stage, carries the diagnostics each source reported about itself, and
   says why routing stopped early, if it did. With `RouteExplain::Decisions` it
-  also lists each rejected, suppressed, or replacing hit by subject.
+  also lists each invalidated, rejected, suppressed, or replacing hit by
+  subject.
+
+A source's offers are held until it returns. If it reports
+`BackendFailed { partial: false }`, the offers before that diagnostic are
+invalidated: they never reach verification, reconciliation, or stop limits,
+so a failing source cannot displace hits from reliable sources or stop a
+fallback stage from running.
 
 Route policy stays explicit. Callers choose whether to exhaust the full plan,
 stop early after enough retained hits, and reconcile same-subject hits across
