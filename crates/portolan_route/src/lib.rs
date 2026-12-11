@@ -750,30 +750,22 @@ fn stop_reason_for_stage(
 
 struct RetainedHits<S: SubjectRef, A, E> {
     hits: Vec<PortolanHit<S, A, E>>,
-    subject_slots: Vec<(S, usize)>,
 }
 
 impl<S: SubjectRef, A, E> RetainedHits<S, A, E> {
     fn new() -> Self {
-        Self {
-            hits: Vec::new(),
-            subject_slots: Vec::new(),
-        }
+        Self { hits: Vec::new() }
     }
 
+    /// Position of the first retained hit for `subject`.
+    ///
+    /// Under the subject-reconciling policies each subject is retained at most
+    /// once, so the first match is the only one.
     fn subject_index(&self, subject: &S) -> Option<usize> {
-        self.subject_slots.iter().find_map(|(candidate, index)| {
-            if candidate == subject {
-                Some(*index)
-            } else {
-                None
-            }
-        })
+        self.hits.iter().position(|hit| &hit.subject == subject)
     }
 
     fn retain(&mut self, hit: PortolanHit<S, A, E>) {
-        let slot = self.hits.len();
-        self.subject_slots.push((hit.subject.clone(), slot));
         self.hits.push(hit);
     }
 
