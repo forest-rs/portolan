@@ -31,6 +31,12 @@ unknown result id, or an update its declared capabilities do not allow), the
 coordinator marks it `Failed` and names the broken rule as a typed
 `ProtocolViolation` on that status event.
 
+The coordinator publishes exactly one terminal status per source, and nothing
+for that source after it. A source's terminal status must be the last event it
+emits: if more events follow it in the same poll, the coordinator publishes
+`Failed` with `ProtocolViolation::EventAfterTerminal` instead, naming the
+terminal state the source reported, and drops the trailing events.
+
 A terminal status never retracts a source's earlier results. When a source
 fails, including when the coordinator fails it for breaking the live protocol,
 the coordinator sends no removals for what it already delivered. Surfaces that

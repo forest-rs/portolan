@@ -290,7 +290,13 @@ pub enum ProtocolViolation {
         found: Revision,
     },
     /// The source emitted an event after reporting a terminal status.
-    EventAfterTerminal,
+    ///
+    /// The coordinator publishes one terminal status per source, so it does
+    /// not publish the status the source reported; `reported` keeps it.
+    EventAfterTerminal {
+        /// Terminal state the source reported before its next event.
+        reported: SourceState,
+    },
     /// The source emitted a second [`SourceSearchEvent::Begin`].
     RepeatedBegin,
     /// The source emitted a patch, progress, or status event before
@@ -695,6 +701,12 @@ pub enum SearchEvent<
         progress: Progress,
     },
     /// Coordinator-level lifecycle change for one source.
+    ///
+    /// Each source receives exactly one terminal status, and no further event
+    /// for that source follows it. When a source emits events after its own
+    /// terminal status, the coordinator publishes [`SourceState::Failed`]
+    /// with [`ProtocolViolation::EventAfterTerminal`] in place of the status
+    /// the source reported.
     ///
     /// A terminal status does not retract the source's earlier results: the
     /// coordinator emits no [`SessionPatchOp::Remove`] operations for them,
@@ -1312,14 +1324,30 @@ where
                 )
             };
 
-            for event in source_events {
+            let mut events = source_events.into_iter().peekable();
+            while let Some(event) = events.next() {
                 let capabilities = self.active[index].capabilities;
                 let validation = validate_source_event(
                     &mut self.active[index].protocol,
                     capabilities,
                     self.session_id,
                     &event,
-                );
+                )
+                .and_then(|()| match &event {
+                    // A terminal status must be the source's last event. The
+                    // coordinator stops polling a source once it is terminal,
+                    // so only events later in this same batch can follow one.
+                    // Checking here, before publishing, keeps the published
+                    // terminal status unique.
+                    SourceSearchEvent::StatusChanged { status, .. }
+                        if status.state.is_terminal() && events.peek().is_some() =>
+                    {
+                        Err(ProtocolViolation::EventAfterTerminal {
+                            reported: status.state,
+                        })
+                    }
+                    _ => Ok(()),
+                });
                 if let Err(violation) = validation {
                     emitted += 1;
                     let revision = self.bump_revision();
@@ -1425,9 +1453,6 @@ fn validate_source_event<S: SubjectRef, A, E, Progress, Detail>(
         });
     }
 
-    if state.terminal {
-        return Err(ProtocolViolation::EventAfterTerminal);
-    }
     state.remember_revision(event_revision)?;
 
     let require = |declared: bool, capability: SourceCapability| {
@@ -2712,6 +2737,8 @@ mod tests {
         assert!(fourth.terminal);
 
         let events = buffer.take();
+
+        assert_lifecycle_invariants(&events);
         assert!(matches!(
             &events[0],
             SearchEvent::SessionStarted { session_id }
@@ -2761,6 +2788,8 @@ mod tests {
         assert!(poll.terminal);
 
         let events = buffer.take();
+
+        assert_lifecycle_invariants(&events);
         assert!(matches!(events[0], SearchEvent::SessionStarted { .. }));
         assert!(matches!(
             &events[1],
@@ -2789,6 +2818,8 @@ mod tests {
         assert!(poll.terminal);
 
         let events = buffer.take();
+
+        assert_lifecycle_invariants(&events);
         assert!(matches!(
             &events[1],
             SearchEvent::SourceStarted { source, .. } if *source == "virtual"
@@ -2819,6 +2850,8 @@ mod tests {
         assert!(poll.terminal);
 
         let events = buffer.take();
+
+        assert_lifecycle_invariants(&events);
         assert!(matches!(
             &events[1],
             SearchEvent::SourceStarted { source, .. } if *source == "virtual"
@@ -2849,6 +2882,8 @@ mod tests {
         assert!(poll.terminal);
 
         let events = buffer.take();
+
+        assert_lifecycle_invariants(&events);
         assert!(matches!(
             &events[1],
             SearchEvent::StatusChanged { source, status, violation, .. }
@@ -2875,6 +2910,8 @@ mod tests {
         assert!(poll.terminal);
 
         let events = buffer.take();
+
+        assert_lifecycle_invariants(&events);
         assert!(matches!(
             &events[1],
             SearchEvent::SourceStarted { source, .. } if *source == "virtual"
@@ -2905,6 +2942,8 @@ mod tests {
         assert!(poll.terminal);
 
         let events = buffer.take();
+
+        assert_lifecycle_invariants(&events);
         assert!(matches!(
             &events[1],
             SearchEvent::SourceStarted { source, .. } if *source == "virtual"
@@ -2935,6 +2974,8 @@ mod tests {
         assert!(poll.terminal);
 
         let events = buffer.take();
+
+        assert_lifecycle_invariants(&events);
         assert!(matches!(
             &events[1],
             SearchEvent::SourceStarted { source, .. } if *source == "virtual"
@@ -2965,6 +3006,8 @@ mod tests {
         assert!(poll.terminal);
 
         let events = buffer.take();
+
+        assert_lifecycle_invariants(&events);
         assert!(matches!(
             &events[1],
             SearchEvent::SourceStarted { source, .. } if *source == "virtual"
@@ -2995,6 +3038,8 @@ mod tests {
         assert!(poll.terminal);
 
         let events = buffer.take();
+
+        assert_lifecycle_invariants(&events);
         assert!(matches!(
             &events[1],
             SearchEvent::SourceStarted { source, .. } if *source == "virtual"
@@ -3025,6 +3070,8 @@ mod tests {
         assert!(poll.terminal, "malformed source should end the session");
 
         let events = buffer.take();
+
+        assert_lifecycle_invariants(&events);
         assert!(matches!(
             &events[1],
             SearchEvent::SourceStarted { source, .. } if *source == "virtual"
@@ -3130,12 +3177,186 @@ mod tests {
             session.poll_events_into(&mut buffer).terminal,
             "scripted sources finish in one poll"
         );
-        buffer.take().into_iter().find_map(|event| match event {
+        let events = buffer.take();
+        assert_lifecycle_invariants(&events);
+        events.into_iter().find_map(|event| match event {
             SearchEvent::StatusChanged {
                 status, violation, ..
             } if status.state == SourceState::Failed => violation,
             _ => None,
         })
+    }
+
+    type DemoSearchEvent = SearchEvent<&'static str, DemoSubject>;
+
+    /// Lifecycle contract every coordinated event stream keeps:
+    /// - coordinator revisions strictly increase;
+    /// - each source gets exactly one terminal status, and no event for that
+    ///   source follows it;
+    /// - `SessionFinished` is published once, last.
+    fn assert_lifecycle_invariants(events: &[DemoSearchEvent]) {
+        let mut previous: Option<Revision> = None;
+        let mut terminal_sources: Vec<&'static str> = Vec::new();
+        for (position, event) in events.iter().enumerate() {
+            let (revision, source) = match event {
+                SearchEvent::SessionStarted { .. } => continue,
+                SearchEvent::SessionFinished { revision, .. } => {
+                    assert_eq!(position + 1, events.len(), "SessionFinished comes last");
+                    (*revision, None)
+                }
+                SearchEvent::SourceStarted {
+                    revision, source, ..
+                }
+                | SearchEvent::ApplyPatch {
+                    revision, source, ..
+                }
+                | SearchEvent::Progress {
+                    revision, source, ..
+                } => (*revision, Some(*source)),
+                SearchEvent::StatusChanged {
+                    revision,
+                    source,
+                    status,
+                    ..
+                } => {
+                    assert!(
+                        !terminal_sources.contains(source),
+                        "{source} received a second terminal status: {events:#?}"
+                    );
+                    if status.state.is_terminal() {
+                        terminal_sources.push(*source);
+                        if let Some(previous) = previous {
+                            assert!(*revision > previous, "revisions strictly increase");
+                        }
+                        previous = Some(*revision);
+                        continue;
+                    }
+                    (*revision, Some(*source))
+                }
+            };
+            if let Some(source) = source {
+                assert!(
+                    !terminal_sources.contains(&source),
+                    "{source} published an event after its terminal status: {events:#?}"
+                );
+            }
+            if let Some(previous) = previous {
+                assert!(revision > previous, "revisions strictly increase");
+            }
+            previous = Some(revision);
+        }
+    }
+
+    /// Terminal statuses the coordinator published, with their violations.
+    fn terminal_statuses(
+        events: &[DemoSearchEvent],
+    ) -> Vec<(SourceState, Option<ProtocolViolation>)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                SearchEvent::StatusChanged {
+                    status, violation, ..
+                } if status.state.is_terminal() => Some((status.state, *violation)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Source-local result ids the coordinator published as inserts.
+    fn inserted_ids(events: &[DemoSearchEvent]) -> Vec<u64> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                SearchEvent::ApplyPatch { ops, .. } => Some(ops),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|op| match op {
+                super::SessionPatchOp::Insert { result } => Some(result.id.local.get()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn run_script(script: Script) -> Vec<DemoSearchEvent> {
+        let source = ScriptedSource {
+            capabilities: SourceCapabilities::snapshot(),
+            script,
+        };
+        let sources = [("virtual", &source as &dyn StagedLiveSource<DemoSubject>)];
+        let mut session = LiveCoordinator::new().begin_session(
+            RoutePlan::standard(),
+            &sources,
+            PortolanQuery::<(), ()>::text("camera"),
+            RetrievalContext::default(),
+            portolan_core::RetrievalBudget::interactive_default(),
+        );
+        let mut buffer = SearchEventBuffer::new();
+        while !session.poll_events_into(&mut buffer).terminal {}
+        let events = buffer.take();
+        assert_lifecycle_invariants(&events);
+        events
+    }
+
+    #[test]
+    fn valid_completion_publishes_exactly_one_terminal_status() {
+        let events = run_script(|id| vec![begin(id, 0), insert(id, 1, &[0]), complete(id, 2)]);
+
+        assert_eq!(terminal_statuses(&events), [(SourceState::Complete, None)]);
+        assert_eq!(inserted_ids(&events), [0]);
+    }
+
+    #[test]
+    fn trailing_event_after_completion_publishes_one_failed_status() {
+        let events = run_script(|id| {
+            vec![
+                begin(id, 0),
+                insert(id, 1, &[0]),
+                complete(id, 2),
+                insert(id, 3, &[1]),
+            ]
+        });
+
+        assert_eq!(
+            terminal_statuses(&events),
+            [(
+                SourceState::Failed,
+                Some(ProtocolViolation::EventAfterTerminal {
+                    reported: SourceState::Complete,
+                })
+            )],
+            "the claimed completion is not published, but the violation names it"
+        );
+        assert_eq!(
+            inserted_ids(&events),
+            [0],
+            "results delivered before the terminal status are kept; the trailing patch is not published"
+        );
+    }
+
+    #[test]
+    fn trailing_event_after_a_reported_failure_keeps_the_reported_state() {
+        let events = run_script(|id| {
+            vec![
+                begin(id, 0),
+                SourceSearchEvent::StatusChanged {
+                    session_id: id,
+                    revision: Revision::new(1),
+                    status: StatusUpdate::new(SourceState::Failed),
+                },
+                complete(id, 2),
+            ]
+        });
+
+        assert_eq!(
+            terminal_statuses(&events),
+            [(
+                SourceState::Failed,
+                Some(ProtocolViolation::EventAfterTerminal {
+                    reported: SourceState::Failed,
+                })
+            )]
+        );
     }
 
     fn begin(session_id: QuerySessionId, revision: u64) -> SourceSearchEvent<DemoSubject> {
@@ -3216,7 +3437,9 @@ mod tests {
     fn coordinator_reports_event_after_terminal_status() {
         assert_eq!(
             scripted_violation(|id| vec![begin(id, 0), complete(id, 1), insert(id, 2, &[0])]),
-            Some(ProtocolViolation::EventAfterTerminal)
+            Some(ProtocolViolation::EventAfterTerminal {
+                reported: SourceState::Complete,
+            })
         );
     }
 
@@ -3242,6 +3465,8 @@ mod tests {
         assert!(second.terminal);
 
         let events = buffer.take();
+
+        assert_lifecycle_invariants(&events);
         assert!(events.iter().any(|event| {
             matches!(
                 event,
@@ -3276,6 +3501,8 @@ mod tests {
         assert!(poll.terminal);
 
         let events = buffer.take();
+
+        assert_lifecycle_invariants(&events);
         assert!(matches!(events[0], SearchEvent::SessionStarted { .. }));
         assert!(matches!(
             &events[1],
@@ -3312,6 +3539,8 @@ mod tests {
         assert!(second.terminal);
 
         let events = buffer.take();
+
+        assert_lifecycle_invariants(&events);
         assert!(events.iter().any(|event| {
             matches!(
                 event,
@@ -3341,6 +3570,8 @@ mod tests {
         assert!(poll.terminal);
 
         let events = buffer.take();
+
+        assert_lifecycle_invariants(&events);
         assert!(matches!(events[0], SearchEvent::SessionStarted { .. }));
         assert!(matches!(
             &events[1],
