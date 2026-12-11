@@ -26,7 +26,6 @@ rust-version = "1.88.0"
 authors = ["Portolan Contributors"]
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/forest-rs/portolan"
-homepage = "https://github.com/forest-rs/portolan"
 keywords = ["navigation", "retrieval", "search"]
 categories = ["data-structures", "development-tools"]
 
@@ -36,7 +35,6 @@ portolan = { default-features = false, path = "crates/portolan" }
 portolan_core = { default-features = false, path = "crates/portolan_core" }
 portolan_filter = { default-features = false, path = "crates/portolan_filter" }
 portolan_ingest = { default-features = false, path = "crates/portolan_ingest" }
-portolan_integration_tests = { path = "crates/portolan_integration_tests" }
 portolan_leit = { default-features = false, path = "crates/portolan_leit" }
 portolan_live = { default-features = false, path = "crates/portolan_live" }
 portolan_observe = { default-features = false, path = "crates/portolan_observe" }
