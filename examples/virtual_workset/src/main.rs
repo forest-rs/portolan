@@ -6,7 +6,7 @@
 use std::string::String;
 use std::vec::Vec;
 
-use leit_core::{FieldId, Score};
+use leit_common::{FieldId, Score};
 use leit_index::SearchScorer;
 use leit_text::{Analyzer, FieldAnalyzers, UnicodeNormalizer, WhitespaceTokenizer};
 use portolan_core::{

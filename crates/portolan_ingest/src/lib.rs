@@ -15,7 +15,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
-use leit_core::FieldId;
+use leit_common::FieldId;
 use leit_index::{InMemoryIndex, InMemoryIndexBuilder, IndexError};
 use leit_text::FieldAnalyzers;
 use portolan_core::SubjectRef;
@@ -72,7 +72,7 @@ mod tests {
     use alloc::vec;
 
     use super::{FieldAlias, build_leit_index};
-    use leit_core::FieldId;
+    use leit_common::FieldId;
     use leit_index::{ExecutionWorkspace, NoFilter};
     use leit_text::{Analyzer, FieldAnalyzers, UnicodeNormalizer, WhitespaceTokenizer};
     use portolan_core::StandardAffordance;
@@ -116,6 +116,7 @@ mod tests {
                 "open",
                 5,
                 leit_index::SearchScorer::bm25(),
+                leit_index::PlanOptions::default(),
                 &NoFilter,
             )
             .expect("search should succeed");

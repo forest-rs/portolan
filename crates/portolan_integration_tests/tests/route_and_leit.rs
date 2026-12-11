@@ -3,7 +3,7 @@
 
 //! Integration tests covering staged routing and the Leit adapter seam.
 
-use leit_core::{FieldId, Score};
+use leit_common::{FieldId, Score};
 use leit_index::{InMemoryIndex, InMemoryIndexBuilder, SearchScorer};
 use leit_text::{Analyzer, FieldAnalyzers, UnicodeNormalizer, WhitespaceTokenizer};
 use portolan_core::{

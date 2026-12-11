@@ -6,7 +6,7 @@ version = 4
 name = "basic_routing"
 version = "0.1.0"
 dependencies = [
- "leit_core",
+ "leit_common",
  "leit_index",
  "leit_text",
  "portolan_core",
@@ -19,10 +19,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "bytemuck"
+version = "1.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+dependencies = [
+ "bytemuck_derive",
+]
+
+[[package]]
+name = "bytemuck_derive"
+version = "1.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "command_palette"
 version = "0.1.0"
 dependencies = [
- "leit_core",
+ "leit_common",
  "leit_index",
  "leit_text",
  "portolan",
@@ -178,54 +198,67 @@ dependencies = [
 [[package]]
 name = "leit_collect"
 version = "0.1.0"
-source = "git+https://github.com/forest-rs/leit.git?rev=e8c11949fd1935f94dfecade8626ccdc9a316bbb#e8c11949fd1935f94dfecade8626ccdc9a316bbb"
+source = "git+https://github.com/forest-rs/leit.git?rev=4bed62ca1b97123ca8fc617216625691606409d7#4bed62ca1b97123ca8fc617216625691606409d7"
 dependencies = [
- "leit_core",
+ "leit_common",
 ]
 
 [[package]]
-name = "leit_core"
+name = "leit_common"
 version = "0.1.0"
-source = "git+https://github.com/forest-rs/leit.git?rev=e8c11949fd1935f94dfecade8626ccdc9a316bbb#e8c11949fd1935f94dfecade8626ccdc9a316bbb"
+source = "git+https://github.com/forest-rs/leit.git?rev=4bed62ca1b97123ca8fc617216625691606409d7#4bed62ca1b97123ca8fc617216625691606409d7"
+dependencies = [
+ "bytemuck",
+]
 
 [[package]]
 name = "leit_index"
 version = "0.1.0"
-source = "git+https://github.com/forest-rs/leit.git?rev=e8c11949fd1935f94dfecade8626ccdc9a316bbb#e8c11949fd1935f94dfecade8626ccdc9a316bbb"
+source = "git+https://github.com/forest-rs/leit.git?rev=4bed62ca1b97123ca8fc617216625691606409d7#4bed62ca1b97123ca8fc617216625691606409d7"
 dependencies = [
+ "bytemuck",
  "leit_collect",
- "leit_core",
+ "leit_common",
+ "leit_postings",
  "leit_query",
  "leit_score",
  "leit_text",
 ]
 
 [[package]]
+name = "leit_postings"
+version = "0.1.0"
+source = "git+https://github.com/forest-rs/leit.git?rev=4bed62ca1b97123ca8fc617216625691606409d7#4bed62ca1b97123ca8fc617216625691606409d7"
+dependencies = [
+ "leit_common",
+]
+
+[[package]]
 name = "leit_query"
 version = "0.1.0"
-source = "git+https://github.com/forest-rs/leit.git?rev=e8c11949fd1935f94dfecade8626ccdc9a316bbb#e8c11949fd1935f94dfecade8626ccdc9a316bbb"
+source = "git+https://github.com/forest-rs/leit.git?rev=4bed62ca1b97123ca8fc617216625691606409d7#4bed62ca1b97123ca8fc617216625691606409d7"
 dependencies = [
- "leit_core",
+ "leit_common",
 ]
 
 [[package]]
 name = "leit_score"
 version = "0.1.0"
-source = "git+https://github.com/forest-rs/leit.git?rev=e8c11949fd1935f94dfecade8626ccdc9a316bbb#e8c11949fd1935f94dfecade8626ccdc9a316bbb"
+source = "git+https://github.com/forest-rs/leit.git?rev=4bed62ca1b97123ca8fc617216625691606409d7#4bed62ca1b97123ca8fc617216625691606409d7"
 dependencies = [
  "core_maths",
- "leit_core",
+ "leit_common",
 ]
 
 [[package]]
 name = "leit_text"
 version = "0.1.0"
-source = "git+https://github.com/forest-rs/leit.git?rev=e8c11949fd1935f94dfecade8626ccdc9a316bbb#e8c11949fd1935f94dfecade8626ccdc9a316bbb"
+source = "git+https://github.com/forest-rs/leit.git?rev=4bed62ca1b97123ca8fc617216625691606409d7#4bed62ca1b97123ca8fc617216625691606409d7"
 dependencies = [
  "icu_casemap",
  "icu_locale_core",
  "icu_normalizer",
- "leit_core",
+ "leit_common",
 ]
 
 [[package]]
@@ -266,7 +299,7 @@ dependencies = [
 name = "portolan_core"
 version = "0.1.0"
 dependencies = [
- "leit_core",
+ "leit_common",
 ]
 
 [[package]]
@@ -277,7 +310,7 @@ version = "0.1.0"
 name = "portolan_ingest"
 version = "0.1.0"
 dependencies = [
- "leit_core",
+ "leit_common",
  "leit_index",
  "leit_text",
  "portolan_core",
@@ -288,7 +321,7 @@ dependencies = [
 name = "portolan_integration_tests"
 version = "0.1.0"
 dependencies = [
- "leit_core",
+ "leit_common",
  "leit_index",
  "leit_text",
  "portolan_core",
@@ -339,7 +372,7 @@ name = "portolan_schema"
 version = "0.1.0"
 dependencies = [
  "hashbrown",
- "leit_core",
+ "leit_common",
  "portolan_core",
 ]
 
@@ -489,7 +522,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 name = "virtual_workset"
 version = "0.1.0"
 dependencies = [
- "leit_core",
+ "leit_common",
  "leit_index",
  "leit_text",
  "portolan_core",

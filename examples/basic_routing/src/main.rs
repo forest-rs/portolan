@@ -3,7 +3,7 @@
 
 //! Example showing Portolan routing over projected subjects.
 
-use leit_core::FieldId;
+use leit_common::FieldId;
 use leit_index::SearchScorer;
 use leit_text::{Analyzer, FieldAnalyzers, UnicodeNormalizer, WhitespaceTokenizer};
 use portolan_core::{
@@ -80,7 +80,7 @@ impl RetrievalSource<DemoSubject, (), (), (), StandardAffordance, &'static str> 
             out.push(
                 PortolanHit::new(
                     DemoSubject::Recent("recent.scene"),
-                    leit_core::Score::new(0.2),
+                    leit_common::Score::new(0.2),
                     RetrievalOrigin::ContextCache,
                 )
                 .with_affordances(vec![Affordance::new(StandardAffordance::Open)]),

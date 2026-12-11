@@ -13,11 +13,11 @@ categories.workspace = true
 
 [features]
 default = ["std"]
-std = ["portolan_core/std", "leit_core/std"]
+std = ["portolan_core/std", "leit_common/std"]
 
 [dependencies]
 hashbrown = { features = ["default-hasher"], workspace = true }
-leit_core = { workspace = true }
+leit_common = { workspace = true }
 portolan_core = { workspace = true }
 
 [lints]
