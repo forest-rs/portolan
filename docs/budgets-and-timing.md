@@ -1,6 +1,6 @@
 # Budgets and timing
 
-Status: proposed, to be implemented in the same PR.
+Status: implemented.
 
 ## Goal
 
