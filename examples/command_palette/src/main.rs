@@ -16,7 +16,7 @@ use portolan::{
     ParsedQuery, PortolanHit, PortolanQuery, ReconciliationPolicy, RetrievalBudget,
     RetrievalContext, RetrievalOrigin, RetrievalRouter, RetrievalSource, RouteExplain, RoutePlan,
     RoutePolicy, RouteReport, RouteRequest, RouteSource, RouteStage, RoutedHit, Score,
-    StandardAffordance, StopReason, subject_verifier,
+    StandardAffordance, StdClock, StopReason, subject_verifier,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -356,11 +356,13 @@ impl<'a> CommandPalette<'a> {
                     }
                 },
             );
+        let clock = StdClock::new();
         let request = RouteRequest::new(&query, context)
             .with_plan(self.plan)
             .with_budget(self.budget)
             .with_policy(self.policy)
-            .with_explain(RouteExplain::Decisions);
+            .with_explain(RouteExplain::Decisions)
+            .with_clock(&clock);
         let outcome = self.router.route(&request, &self.sources, &verifier);
         let items = outcome
             .hits
@@ -614,17 +616,21 @@ fn main() {
     println!("   sources:");
     for record in &response.report.sources {
         println!(
-            "     - {} ({}) {:?}: offered={} admitted={} invalidated={} rejected={} suppressed={} replacing={}",
+            "     - {} ({}) {:?}: offered={} admitted={} invalidated={} over_budget={} rejected={} suppressed={} replacing={}",
             record.id,
             stage_label(record.stage),
             record.status,
             record.counts.offered,
             record.counts.admitted,
             record.counts.invalidated,
+            record.counts.over_budget,
             record.counts.rejected,
             record.counts.suppressed,
             record.counts.replacing
         );
+        if let (Some(elapsed_us), Some(given_us)) = (record.elapsed_us, record.time_given_us) {
+            println!("       took {elapsed_us}us of the {given_us}us it was given");
+        }
         for diagnostic in &record.diagnostics {
             println!("       diagnostic: {diagnostic:?}");
         }
@@ -636,6 +642,9 @@ fn main() {
             let what = match decision.kind {
                 DecisionKind::Invalidated => {
                     String::from("invalidated by the source's backend failure")
+                }
+                DecisionKind::OverBudget => {
+                    String::from("dropped; the source offered more than its candidate limit")
                 }
                 DecisionKind::Rejected => String::from("rejected by verification"),
                 DecisionKind::Suppressed { kept } => format!(
@@ -662,7 +671,18 @@ fn main() {
                 stage_label(stage),
                 admitted
             ),
+            StopReason::TimeBudget { stage, elapsed_us } => println!(
+                "   stopped early: time budget used up after {}us, before the next {} source",
+                elapsed_us,
+                stage_label(stage)
+            ),
         }
+    }
+    if let Some(elapsed_us) = response.report.elapsed_us {
+        println!(
+            "   pass took {elapsed_us}us of a {}us budget",
+            response.report.budget.max_time_us
+        );
     }
 
     for (index, item) in response.items.iter().enumerate() {

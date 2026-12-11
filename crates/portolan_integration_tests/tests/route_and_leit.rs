@@ -189,6 +189,7 @@ fn assert_report_balanced(report: &RouteReport<&'static str, DemoSubject>) {
         counts.offered
             == counts.admitted
                 + counts.invalidated
+                + counts.over_budget
                 + counts.rejected
                 + counts.suppressed
                 + counts.replacing
@@ -292,7 +293,7 @@ fn stops_after_stage_hit_limit_before_later_stages() {
     let report = &outcome.report;
 
     assert_eq!(visited(report), ["leit.materialized"]);
-    assert_eq!(report.sources[1].status, SourceStatus::StoppedBeforeStage);
+    assert_eq!(report.sources[1].status, SourceStatus::NotReached);
     assert_eq!(report.stages.len(), 1);
     assert_eq!(report.stages[0].stage, RouteStage::Materialized);
     assert_eq!(report.totals.admitted, 1);
@@ -339,6 +340,7 @@ fn deduplicates_subjects_across_stages_when_requested() {
             offered: 2,
             admitted: 1,
             invalidated: 0,
+            over_budget: 0,
             rejected: 0,
             suppressed: 1,
             replacing: 0,
@@ -433,6 +435,7 @@ fn verification_rejects_hits_before_they_pollute_duplicate_tracking() {
             offered: 2,
             admitted: 1,
             invalidated: 0,
+            over_budget: 0,
             rejected: 1,
             suppressed: 0,
             replacing: 0,
@@ -524,6 +527,7 @@ fn keeps_higher_scoring_subject_when_requested() {
             offered: 2,
             admitted: 1,
             invalidated: 0,
+            over_budget: 0,
             rejected: 0,
             suppressed: 0,
             replacing: 1,

@@ -9,12 +9,15 @@
 //! - the host registers each source as a [`RouteSource`] with an id and a
 //!   [`RouteStage`]
 //! - a [`RouteRequest`] carries the query, context, budget, [`RoutePlan`],
-//!   [`RoutePolicy`], and how much detail to record
+//!   [`RoutePolicy`], how much detail to record, and optionally a
+//!   [`Clock`] for timing and the time budget
 //! - [`RetrievalRouter::route`] runs the pass, verifying each candidate with a
-//!   [`HitVerifier`] and reconciling repeated subjects
+//!   [`HitVerifier`] and reconciling repeated subjects, and enforces the time
+//!   budget and the per-source candidate limit
 //! - the [`RouteOutcome`] holds the retained [`RoutedHit`] values, each tagged
 //!   with the source that produced it, and a [`RouteReport`] with one record
-//!   per source, per-stage counts, source diagnostics, and any early stop
+//!   per source, per-stage counts, source diagnostics, timings, and any early
+//!   stop
 //!
 //! ```
 //! use portolan_core::{PortolanHit, RetrievalBudget, RetrievalContext, RetrievalOrigin, Score};
@@ -71,7 +74,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use portolan_core::{
-    PortolanHit, RetrievalBudget, RetrievalContext, StandardAffordance, SubjectRef,
+    Clock, PortolanHit, RetrievalBudget, RetrievalContext, StandardAffordance, SubjectRef,
 };
 use portolan_query::PortolanQuery;
 use portolan_source::{CandidateSink, RetrievalSource, SourceDiagnostic};
@@ -550,15 +553,20 @@ pub enum RouteExplain {
 /// Inputs for one routed retrieval pass.
 ///
 /// [`Self::new`] starts from [`RetrievalBudget::interactive_default`],
-/// [`RoutePlan::standard`], [`RoutePolicy::exhaustive`], and
-/// [`RouteExplain::Summary`]; the `with_*` methods replace one input each.
-#[derive(Debug)]
+/// [`RoutePlan::standard`], [`RoutePolicy::exhaustive`],
+/// [`RouteExplain::Summary`], and no clock; the `with_*` methods replace one
+/// input each.
 pub struct RouteRequest<'a, Scope = (), Filter = (), Context = ()> {
     /// Query to route.
     pub query: &'a PortolanQuery<Scope, Filter>,
     /// Host context passed to every source and to the verifier.
     pub context: &'a RetrievalContext<Context>,
-    /// Budget passed to every source.
+    /// Budget for the pass.
+    ///
+    /// [`RetrievalBudget::max_time_us`] covers the whole pass and is enforced
+    /// only when [`Self::clock`] is set. The router also enforces
+    /// [`RetrievalBudget::max_candidates_per_source`]. The other limits are
+    /// passed to sources to enforce.
     pub budget: RetrievalBudget,
     /// Stage order.
     pub plan: RoutePlan,
@@ -566,6 +574,11 @@ pub struct RouteRequest<'a, Scope = (), Filter = (), Context = ()> {
     pub policy: RoutePolicy,
     /// How much per-hit detail to record.
     pub explain: RouteExplain,
+    /// Clock used to time the pass and enforce its time budget.
+    ///
+    /// Without a clock nothing is timed, the time budget is not enforced,
+    /// and every elapsed time in the report is `None`.
+    pub clock: Option<&'a dyn Clock>,
 }
 
 impl<'a, Scope, Filter, Context> RouteRequest<'a, Scope, Filter, Context> {
@@ -581,6 +594,7 @@ impl<'a, Scope, Filter, Context> RouteRequest<'a, Scope, Filter, Context> {
             plan: RoutePlan::standard(),
             policy: RoutePolicy::exhaustive(),
             explain: RouteExplain::Summary,
+            clock: None,
         }
     }
 
@@ -611,6 +625,31 @@ impl<'a, Scope, Filter, Context> RouteRequest<'a, Scope, Filter, Context> {
         self.explain = explain;
         self
     }
+
+    /// Time the pass with `clock` and enforce its time budget.
+    #[must_use]
+    pub const fn with_clock(mut self, clock: &'a dyn Clock) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+}
+
+impl<Scope, Filter, Context> fmt::Debug for RouteRequest<'_, Scope, Filter, Context>
+where
+    PortolanQuery<Scope, Filter>: fmt::Debug,
+    RetrievalContext<Context>: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RouteRequest")
+            .field("query", self.query)
+            .field("context", self.context)
+            .field("budget", &self.budget)
+            .field("plan", &self.plan)
+            .field("policy", &self.policy)
+            .field("explain", &self.explain)
+            .field("clock", &self.clock.map(|_| "dyn Clock"))
+            .finish()
+    }
 }
 
 impl<Scope, Filter, Context> Clone for RouteRequest<'_, Scope, Filter, Context> {
@@ -637,8 +676,8 @@ pub struct RoutedHit<SourceId, S: SubjectRef, A = StandardAffordance, E = ()> {
 /// What happened to the candidates offered during part of a routed pass.
 ///
 /// Every offered candidate is counted exactly once in one of the other
-/// fields, so
-/// `offered == admitted + invalidated + rejected + suppressed + replacing`.
+/// fields, so `offered == admitted + invalidated + over_budget + rejected +
+/// suppressed + replacing`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct HitCounts {
     /// Candidates the source pushed.
@@ -649,6 +688,9 @@ pub struct HitCounts {
     /// [`SourceDiagnostic::BackendFailed`] with `partial: false` after
     /// offering them. They never reach verification or reconciliation.
     pub invalidated: u32,
+    /// Candidates dropped because the source had already offered
+    /// [`RetrievalBudget::max_candidates_per_source`] eligible candidates.
+    pub over_budget: u32,
     /// Candidates the verifier rejected.
     pub rejected: u32,
     /// Candidates dropped because their subject was already retained.
@@ -662,6 +704,7 @@ impl HitCounts {
         add(&mut self.offered, other.offered);
         add(&mut self.admitted, other.admitted);
         add(&mut self.invalidated, other.invalidated);
+        add(&mut self.over_budget, other.over_budget);
         add(&mut self.rejected, other.rejected);
         add(&mut self.suppressed, other.suppressed);
         add(&mut self.replacing, other.replacing);
@@ -681,8 +724,9 @@ pub enum SourceStatus {
     Visited,
     /// The plan does not include the source's stage, so the source did not run.
     StageNotInPlan,
-    /// A stop policy ended routing before the source's stage ran.
-    StoppedBeforeStage,
+    /// Routing stopped before the source ran. [`RouteReport::stop`] says
+    /// why.
+    NotReached,
 }
 
 /// Report for one source passed to [`RetrievalRouter::route`].
@@ -698,6 +742,18 @@ pub struct SourceRecord<SourceId> {
     pub counts: HitCounts,
     /// Diagnostics the source reported, in the order it reported them.
     pub diagnostics: Vec<SourceDiagnostic>,
+    /// Time budget the source received, in microseconds: the time remaining
+    /// in the pass when it started.
+    ///
+    /// `None` when the request had no clock or the source did not run.
+    pub time_given_us: Option<u64>,
+    /// Time the source spent in `retrieve_into`, in microseconds.
+    ///
+    /// Verification and reconciliation of its offers are not included; they
+    /// count toward [`RouteReport::elapsed_us`]. A value above
+    /// [`Self::time_given_us`] means the source overran its deadline. `None`
+    /// when the request had no clock or the source did not run.
+    pub elapsed_us: Option<u64>,
 }
 
 /// Report for one stage the router entered.
@@ -715,8 +771,8 @@ pub struct StageRecord {
 
 /// Reason routing stopped before exhausting the plan.
 ///
-/// Stop policies are checked after each entered stage and count admitted
-/// hits only.
+/// Hit limits are checked after each entered stage and count admitted hits
+/// only. The time budget is checked before each source runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StopReason {
     /// A stage admitted at least [`RoutePolicy::stop_after_stage_hits`] hits.
@@ -733,6 +789,14 @@ pub enum StopReason {
         /// Hits admitted so far.
         admitted: u32,
     },
+    /// The pass used up [`RetrievalBudget::max_time_us`] before the next
+    /// source could run.
+    TimeBudget {
+        /// Stage of the first source that did not run.
+        stage: RouteStage,
+        /// Microseconds the pass had used.
+        elapsed_us: u64,
+    },
 }
 
 /// What happened to one candidate that was not admitted under a new subject.
@@ -742,6 +806,10 @@ pub enum DecisionKind {
     /// `partial: false` after offering the candidate, so the candidate never
     /// reached verification or reconciliation.
     Invalidated,
+    /// The source had already offered
+    /// [`RetrievalBudget::max_candidates_per_source`] eligible candidates, so
+    /// the router dropped this one.
+    OverBudget,
     /// The verifier rejected the candidate.
     Rejected,
     /// The candidate's subject was already retained from the source `kept`.
@@ -776,8 +844,12 @@ pub struct RouteReport<SourceId, S> {
     pub plan: RoutePlan,
     /// Policy the pass used.
     pub policy: RoutePolicy,
-    /// Budget passed to every source.
+    /// Budget of the pass. With a clock, each source received it with
+    /// [`RetrievalBudget::max_time_us`] replaced by
+    /// [`SourceRecord::time_given_us`].
     pub budget: RetrievalBudget,
+    /// Time the whole pass took, in microseconds. `None` without a clock.
+    pub elapsed_us: Option<u64>,
     /// One record per source passed in, in the caller's order:
     /// `sources[i]` describes the source at position `i`.
     pub sources: Vec<SourceRecord<SourceId>>,
@@ -830,10 +902,20 @@ impl RetrievalRouter {
     /// candidates it offered before that diagnostic are invalidated: they are
     /// counted in [`HitCounts::invalidated`] and never verified, reconciled,
     /// or counted toward stop limits. Candidates offered after the failure
-    /// remain eligible. The remaining candidates are then verified with
-    /// `verifier` and reconciled under `request.policy`, in the order the
-    /// source offered them. After each entered stage the stop policy is
-    /// checked.
+    /// remain eligible. At most
+    /// [`RetrievalBudget::max_candidates_per_source`] eligible candidates are
+    /// kept per source, the first ones offered; the rest are counted in
+    /// [`HitCounts::over_budget`]. The remaining candidates are then verified
+    /// with `verifier` and reconciled under `request.policy`, in the order
+    /// the source offered them. After each entered stage the hit limits of
+    /// `request.policy` are checked.
+    ///
+    /// With a clock in `request.clock`, the pass and each source are timed.
+    /// Before each source runs, the router stops with
+    /// [`StopReason::TimeBudget`] if the pass has used
+    /// [`RetrievalBudget::max_time_us`]; otherwise the source receives the
+    /// budget with `max_time_us` set to the time remaining. A running source
+    /// cannot be interrupted.
     ///
     /// Pass [`NoopHitVerifier`] when no host-truth check is needed.
     pub fn route<SourceId, S, Scope, Filter, Context, A, E, Verifier>(
@@ -853,14 +935,19 @@ impl RetrievalRouter {
                 id: source.id.clone(),
                 stage: source.stage,
                 status: if request.plan.includes(source.stage) {
-                    SourceStatus::StoppedBeforeStage
+                    SourceStatus::NotReached
                 } else {
                     SourceStatus::StageNotInPlan
                 },
                 counts: HitCounts::default(),
                 diagnostics: Vec::new(),
+                time_given_us: None,
+                elapsed_us: None,
             })
             .collect();
+        let started_us = request.clock.map(Clock::now_us);
+        let candidate_limit =
+            usize::try_from(request.budget.max_candidates_per_source).unwrap_or(usize::MAX);
         let mut hits = Vec::new();
         let mut stages = Vec::new();
         let mut totals = HitCounts::default();
@@ -879,6 +966,31 @@ impl RetrievalRouter {
                     continue;
                 }
 
+                // Read the clock once: it decides whether the source may
+                // start and is the source's start time.
+                let timing = match (request.clock, started_us) {
+                    (Some(clock), Some(started_us)) => {
+                        let now_us = clock.now_us();
+                        let used_us = now_us.saturating_sub(started_us);
+                        if used_us >= request.budget.max_time_us {
+                            stop = Some(StopReason::TimeBudget {
+                                stage,
+                                elapsed_us: used_us,
+                            });
+                            break;
+                        }
+                        Some((clock, now_us, request.budget.max_time_us - used_us))
+                    }
+                    _ => None,
+                };
+                let budget = match timing {
+                    Some((_, _, remaining_us)) => RetrievalBudget {
+                        max_time_us: remaining_us,
+                        ..request.budget
+                    },
+                    None => request.budget,
+                };
+
                 let record = &mut records[position];
                 record.status = SourceStatus::Visited;
                 let source_index = SourceIndex::new(position);
@@ -889,14 +1001,16 @@ impl RetrievalRouter {
                     diagnostics: &mut record.diagnostics,
                     decisions: decision_log(request.explain, &mut decisions),
                     source_index,
+                    candidate_limit,
                     counts: &mut counts,
                 };
-                source.source.retrieve_into(
-                    request.query,
-                    request.context,
-                    request.budget,
-                    &mut staging,
-                );
+                source
+                    .source
+                    .retrieve_into(request.query, request.context, budget, &mut staging);
+                if let Some((clock, source_started_us, remaining_us)) = timing {
+                    record.time_given_us = Some(remaining_us);
+                    record.elapsed_us = Some(clock.now_us().saturating_sub(source_started_us));
+                }
 
                 let mut admission = Admission {
                     hits: &mut hits,
@@ -918,16 +1032,21 @@ impl RetrievalRouter {
                 add(&mut sources_visited, 1);
             }
 
+            if sources_visited > 0 {
+                totals.accumulate(stage_counts);
+                stages.push(StageRecord {
+                    stage,
+                    sources_visited,
+                    counts: stage_counts,
+                });
+            }
+            if stop.is_some() {
+                // The time budget ran out inside this stage.
+                break;
+            }
             if sources_visited == 0 {
                 continue;
             }
-
-            totals.accumulate(stage_counts);
-            stages.push(StageRecord {
-                stage,
-                sources_visited,
-                counts: stage_counts,
-            });
 
             stop = stop_reason(
                 request.policy,
@@ -946,6 +1065,12 @@ impl RetrievalRouter {
                 plan: request.plan,
                 policy: request.policy,
                 budget: request.budget,
+                elapsed_us: match (request.clock, started_us) {
+                    (Some(clock), Some(started_us)) => {
+                        Some(clock.now_us().saturating_sub(started_us))
+                    }
+                    _ => None,
+                },
                 sources: records,
                 stages,
                 totals,
@@ -1004,17 +1129,39 @@ struct StagingSink<'a, S: SubjectRef, A, E> {
     diagnostics: &'a mut Vec<SourceDiagnostic>,
     decisions: Option<&'a mut Vec<HitDecision<S>>>,
     source_index: SourceIndex,
+    /// Most eligible offers kept from this source.
+    candidate_limit: usize,
     counts: &'a mut HitCounts,
+}
+
+impl<S: SubjectRef, A, E> StagingSink<'_, S, A, E> {
+    fn decide(&mut self, subject: S, kind: DecisionKind) {
+        if let Some(decisions) = &mut self.decisions {
+            decisions.push(HitDecision {
+                source: self.source_index,
+                subject,
+                kind,
+            });
+        }
+    }
 }
 
 impl<S: SubjectRef, A, E> CandidateSink<S, A, E> for StagingSink<'_, S, A, E> {
     fn push(&mut self, hit: PortolanHit<S, A, E>) {
         add(&mut self.counts.offered, 1);
+        if self.staged.len() >= self.candidate_limit {
+            add(&mut self.counts.over_budget, 1);
+            self.decide(hit.subject, DecisionKind::OverBudget);
+            return;
+        }
         self.staged.push(hit);
     }
 
     fn diagnose(&mut self, diagnostic: SourceDiagnostic) {
         if let SourceDiagnostic::BackendFailed { partial: false, .. } = diagnostic {
+            // Freeing the staged offers also frees their places under the
+            // candidate limit, so a source that recovers can still offer up
+            // to the limit.
             for hit in self.staged.drain(..) {
                 add(&mut self.counts.invalidated, 1);
                 if let Some(decisions) = &mut self.decisions {
@@ -1130,8 +1277,10 @@ mod tests {
         VerificationOutcome, subject_verifier,
     };
     use alloc::vec::Vec;
-    use core::cell::RefCell;
-    use portolan_core::{PortolanHit, RetrievalBudget, RetrievalContext, RetrievalOrigin, Score};
+    use core::cell::{Cell, RefCell};
+    use portolan_core::{
+        Clock, PortolanHit, RetrievalBudget, RetrievalContext, RetrievalOrigin, Score,
+    };
     use portolan_query::PortolanQuery;
     use portolan_source::{BudgetLimit, CandidateSink, RetrievalSource, SourceDiagnostic};
 
@@ -1221,6 +1370,7 @@ mod tests {
             counts.offered,
             counts.admitted
                 + counts.invalidated
+                + counts.over_budget
                 + counts.rejected
                 + counts.suppressed
                 + counts.replacing,
@@ -1285,6 +1435,7 @@ mod tests {
                 offered: 3,
                 admitted: 2,
                 invalidated: 0,
+                over_budget: 0,
                 rejected: 1,
                 suppressed: 0,
                 replacing: 0,
@@ -1296,6 +1447,7 @@ mod tests {
                 offered: 3,
                 admitted: 1,
                 invalidated: 0,
+                over_budget: 0,
                 rejected: 0,
                 suppressed: 1,
                 replacing: 1,
@@ -1389,10 +1541,7 @@ mod tests {
                 admitted: 2,
             })
         );
-        assert_eq!(
-            outcome.report.sources[1].status,
-            SourceStatus::StoppedBeforeStage
-        );
+        assert_eq!(outcome.report.sources[1].status, SourceStatus::NotReached);
         assert_eq!(outcome.report.stages.len(), 1);
     }
 
@@ -1659,7 +1808,7 @@ mod tests {
                 admitted: 2,
             })
         );
-        assert_eq!(report.sources[2].status, SourceStatus::StoppedBeforeStage);
+        assert_eq!(report.sources[2].status, SourceStatus::NotReached);
         assert_eq!(report.totals.invalidated, 0);
         assert_eq!(
             report.sources[1].counts,
@@ -1710,6 +1859,292 @@ mod tests {
                 subject: DemoSubject("a"),
                 kind: DecisionKind::Invalidated,
             }]
+        );
+    }
+
+    /// Clock that only moves when a test source advances it.
+    struct ManualClock(Cell<u64>);
+
+    impl Clock for ManualClock {
+        fn now_us(&self) -> u64 {
+            self.0.get()
+        }
+    }
+
+    /// Source that takes a fixed time on a [`ManualClock`], records the time
+    /// budget it was given, and offers one hit.
+    struct TimedSource<'c> {
+        clock: &'c ManualClock,
+        subject: &'static str,
+        takes_us: u64,
+        given_us: Cell<Option<u64>>,
+    }
+
+    impl<'c> TimedSource<'c> {
+        fn new(clock: &'c ManualClock, subject: &'static str, takes_us: u64) -> Self {
+            Self {
+                clock,
+                subject,
+                takes_us,
+                given_us: Cell::new(None),
+            }
+        }
+    }
+
+    impl RetrievalSource<DemoSubject> for TimedSource<'_> {
+        fn retrieve_into(
+            &self,
+            _query: &PortolanQuery,
+            _context: &RetrievalContext,
+            budget: RetrievalBudget,
+            out: &mut dyn CandidateSink<DemoSubject>,
+        ) {
+            self.given_us.set(Some(budget.max_time_us));
+            self.clock.0.set(self.clock.0.get() + self.takes_us);
+            out.push(PortolanHit::new(
+                DemoSubject(self.subject),
+                Score::new(1.0),
+                RetrievalOrigin::ContextCache,
+            ));
+        }
+    }
+
+    fn time_budget(max_time_us: u64) -> RetrievalBudget {
+        RetrievalBudget {
+            max_time_us,
+            ..RetrievalBudget::interactive_default()
+        }
+    }
+
+    #[test]
+    fn timings_come_from_the_clock_and_sources_share_the_pass_budget() {
+        let clock = ManualClock(Cell::new(1_000));
+        let first = TimedSource::new(&clock, "first", 30);
+        let second = TimedSource::new(&clock, "second", 20);
+        let sources = [
+            RouteSource::new("first", RouteStage::Materialized, &first),
+            RouteSource::new("second", RouteStage::Contextual, &second),
+        ];
+        let query = PortolanQuery::text("q");
+        let context = RetrievalContext::default();
+        let request = RouteRequest::new(&query, &context)
+            .with_budget(time_budget(100))
+            .with_clock(&clock);
+
+        let outcome = RetrievalRouter::new().route(&request, &sources, &NoopHitVerifier);
+        let report = &outcome.report;
+
+        assert_eq!(first.given_us.get(), Some(100));
+        assert_eq!(second.given_us.get(), Some(70), "only the time remaining");
+        assert_eq!(report.sources[0].time_given_us, Some(100));
+        assert_eq!(report.sources[0].elapsed_us, Some(30));
+        assert_eq!(report.sources[1].time_given_us, Some(70));
+        assert_eq!(report.sources[1].elapsed_us, Some(20));
+        assert_eq!(report.elapsed_us, Some(50));
+        assert_eq!(
+            report.budget.max_time_us, 100,
+            "the report keeps the pass budget"
+        );
+        assert_eq!(report.stop, None);
+        assert_eq!(outcome.hits.len(), 2);
+    }
+
+    #[test]
+    fn running_out_of_time_mid_stage_stops_before_the_next_source() {
+        let clock = ManualClock(Cell::new(0));
+        let quick = TimedSource::new(&clock, "quick", 30);
+        let slow = TimedSource::new(&clock, "slow", 30);
+        let skipped = TimedSource::new(&clock, "skipped", 1);
+        let later = TimedSource::new(&clock, "later", 1);
+        let sources = [
+            RouteSource::new("quick", RouteStage::Materialized, &quick),
+            RouteSource::new("slow", RouteStage::Materialized, &slow),
+            RouteSource::new("skipped", RouteStage::Materialized, &skipped),
+            RouteSource::new("later", RouteStage::Contextual, &later),
+        ];
+        let query = PortolanQuery::text("q");
+        let context = RetrievalContext::default();
+        let request = RouteRequest::new(&query, &context)
+            .with_budget(time_budget(50))
+            .with_clock(&clock);
+
+        let outcome = RetrievalRouter::new().route(&request, &sources, &NoopHitVerifier);
+        let report = &outcome.report;
+
+        assert_eq!(
+            report.stop,
+            Some(StopReason::TimeBudget {
+                stage: RouteStage::Materialized,
+                elapsed_us: 60,
+            })
+        );
+        assert_eq!(
+            report
+                .sources
+                .iter()
+                .map(|record| record.status)
+                .collect::<Vec<_>>(),
+            [
+                SourceStatus::Visited,
+                SourceStatus::Visited,
+                SourceStatus::NotReached,
+                SourceStatus::NotReached,
+            ]
+        );
+        assert_eq!(
+            (
+                report.sources[1].time_given_us,
+                report.sources[1].elapsed_us
+            ),
+            (Some(20), Some(30)),
+            "an overrunning source is recorded with its overrun"
+        );
+        assert_eq!(report.sources[2].elapsed_us, None);
+        assert_eq!(skipped.given_us.get(), None, "the skipped source never ran");
+        assert_eq!(report.stages.len(), 1);
+        assert_eq!(report.stages[0].sources_visited, 2);
+        assert_eq!(report.totals.admitted, 2);
+        assert_eq!(outcome.hits.len(), 2, "hits from sources that ran are kept");
+    }
+
+    #[test]
+    fn without_a_clock_nothing_is_timed_and_time_never_stops_routing() {
+        let clock = ManualClock(Cell::new(0));
+        let first = TimedSource::new(&clock, "first", 30);
+        let second = TimedSource::new(&clock, "second", 30);
+        let sources = [
+            RouteSource::new("first", RouteStage::Materialized, &first),
+            RouteSource::new("second", RouteStage::Contextual, &second),
+        ];
+        let query = PortolanQuery::text("q");
+        let context = RetrievalContext::default();
+        let request = RouteRequest::new(&query, &context).with_budget(time_budget(0));
+
+        let outcome = RetrievalRouter::new().route(&request, &sources, &NoopHitVerifier);
+        let report = &outcome.report;
+
+        assert_eq!(report.stop, None);
+        assert_eq!(report.elapsed_us, None);
+        assert!(report.sources.iter().all(|record| {
+            record.status == SourceStatus::Visited
+                && record.elapsed_us.is_none()
+                && record.time_given_us.is_none()
+        }));
+        assert_eq!(
+            first.given_us.get(),
+            Some(0),
+            "the budget passes through unchanged"
+        );
+        assert_eq!(outcome.hits.len(), 2);
+    }
+
+    fn route_with_candidate_limit(
+        sources: &[RouteSource<'_, &'static str, DemoSubject>],
+        max_candidates_per_source: u32,
+    ) -> (
+        Vec<&'static str>,
+        super::RouteReport<&'static str, DemoSubject>,
+    ) {
+        let query = PortolanQuery::text("q");
+        let context = RetrievalContext::default();
+        let request = |explain| {
+            RouteRequest::new(&query, &context)
+                .with_budget(RetrievalBudget {
+                    max_candidates_per_source,
+                    ..RetrievalBudget::interactive_default()
+                })
+                .with_explain(explain)
+        };
+        let summary = RetrievalRouter::new().route(
+            &request(RouteExplain::Summary),
+            sources,
+            &NoopHitVerifier,
+        );
+        let detailed = RetrievalRouter::new().route(
+            &request(RouteExplain::Decisions),
+            sources,
+            &NoopHitVerifier,
+        );
+        let winners = |outcome: &super::RouteOutcome<&'static str, DemoSubject>| {
+            outcome
+                .hits
+                .iter()
+                .map(|routed| routed.hit.subject.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(winners(&summary), winners(&detailed));
+        assert_eq!(summary.report.sources, detailed.report.sources);
+        assert_eq!(summary.report.totals, detailed.report.totals);
+        for record in &detailed.report.sources {
+            assert_balanced(record.counts, record.id);
+        }
+        assert_balanced(detailed.report.totals, "totals");
+        (winners(&detailed), detailed.report)
+    }
+
+    #[test]
+    fn offers_past_the_candidate_limit_are_dropped_and_counted() {
+        const FLOODING: ScriptSource = ScriptSource(&[
+            Step::Offer("first", 0.1),
+            Step::Offer("second", 0.2),
+            Step::Offer("third", 0.9),
+        ]);
+        let sources = [RouteSource::new(
+            "flooding",
+            RouteStage::Materialized,
+            &FLOODING,
+        )];
+
+        let (winners, report) = route_with_candidate_limit(&sources, 2);
+
+        assert_eq!(winners, ["first", "second"], "the first offers win");
+        assert_eq!(
+            report.sources[0].counts,
+            HitCounts {
+                offered: 3,
+                admitted: 2,
+                over_budget: 1,
+                ..HitCounts::default()
+            }
+        );
+        assert_eq!(
+            report.decisions,
+            [HitDecision {
+                source: SourceIndex::new(0),
+                subject: DemoSubject("third"),
+                kind: DecisionKind::OverBudget,
+            }]
+        );
+    }
+
+    #[test]
+    fn invalidated_offers_free_their_places_under_the_candidate_limit() {
+        const RECOVERING: ScriptSource = ScriptSource(&[
+            Step::Offer("lost.1", 0.9),
+            Step::Offer("lost.2", 0.9),
+            Step::Fail { partial: false },
+            Step::Offer("kept.1", 0.5),
+            Step::Offer("kept.2", 0.5),
+            Step::Offer("dropped", 0.5),
+        ]);
+        let sources = [RouteSource::new(
+            "recovering",
+            RouteStage::Materialized,
+            &RECOVERING,
+        )];
+
+        let (winners, report) = route_with_candidate_limit(&sources, 2);
+
+        assert_eq!(winners, ["kept.1", "kept.2"]);
+        assert_eq!(
+            report.sources[0].counts,
+            HitCounts {
+                offered: 5,
+                admitted: 2,
+                invalidated: 2,
+                over_budget: 1,
+                ..HitCounts::default()
+            }
         );
     }
 

@@ -21,8 +21,20 @@ context, budget, plan, policy, and how much to explain) and returns a
 - `report`, a `RouteReport` that accounts for every offered candidate by source
   and by stage, carries the diagnostics each source reported about itself, and
   says why routing stopped early, if it did. With `RouteExplain::Decisions` it
-  also lists each invalidated, rejected, suppressed, or replacing hit by
-  subject.
+  also lists each invalidated, over-budget, rejected, suppressed, or replacing
+  hit by subject.
+
+The router enforces the parts of `RetrievalBudget` it can observe:
+
+- `max_time_us` covers the whole pass. With a clock
+  (`RouteRequest::with_clock`, for example `portolan_core::StdClock`), the
+  router stops before a source when the time is used up, hands each source
+  only the time remaining, and records how long the pass and each source
+  took. Without a clock nothing is timed and the time budget is not enforced.
+- `max_candidates_per_source` keeps the first offers from each source; the
+  rest are counted as over budget.
+- `max_virtual_expansions` and `max_nodes_scanned` are passed to sources,
+  which report `BudgetExhausted` when they reach them.
 
 A source's offers are held until it returns. If it reports
 `BackendFailed { partial: false }`, the offers before that diagnostic are
