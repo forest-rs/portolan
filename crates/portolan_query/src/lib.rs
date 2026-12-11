@@ -51,11 +51,7 @@ impl<Scope, Filter> PortolanQuery<Scope, Filter> {
     ///
     /// This is the usual constructor for the first retrieval slices and simple
     /// surfaces such as command palettes.
-    pub fn text(text: impl Into<String>) -> Self
-    where
-        Scope: Default,
-        Filter: Default,
-    {
+    pub fn text(text: impl Into<String>) -> Self {
         let text = text.into();
         Self::new(text.clone(), ParsedQuery::Text { text })
     }
@@ -134,6 +130,24 @@ mod tests {
         let query = PortolanQuery::<(), ()>::text("open");
 
         assert_eq!(query.raw, "open");
+        assert_eq!(
+            query.parsed,
+            ParsedQuery::Text {
+                text: "open".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn text_constructor_accepts_scope_and_filter_types_without_defaults() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct HostScope;
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct HostFilter;
+
+        let query = PortolanQuery::<HostScope, HostFilter>::text("open");
+
         assert_eq!(
             query.parsed,
             ParsedQuery::Text {
